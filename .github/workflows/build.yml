@@ -119,10 +119,12 @@ jobs:
       - name: Collect release assets
         run: |
           mkdir -p release_assets
+          ls -R artifacts
           cp artifacts/BeamMP-Server-ubuntu24.04-x86_64/BeamMP-Server release_assets/BeamMP-Server-ubuntu24.04-x86_64
           cp artifacts/BeamMP-Launcher-win64/BeamMP-Launcher.exe release_assets/BeamMP-Launcher.exe
-          cp artifacts/BeamMP-client-zip/BeamMP.zip release_assets/BeamMP.zip
-          cp artifacts/BeamMP-client-zip/gen_manifest.py release_assets/gen_manifest.py
+          cp artifacts/BeamMP-client-zip/dist/BeamMP.zip release_assets/BeamMP.zip
+          cp artifacts/BeamMP-client-zip/tools/gen_manifest.py release_assets/gen_manifest.py
+          ls -la release_assets
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
