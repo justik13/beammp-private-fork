@@ -216,6 +216,8 @@ static void CheckPrivateUpdates() {
     }
 
     bool updatedExe = false;
+    bool anyAssetMatched = false;
+    bool allOk = true;
     for (const auto& asset : Release["assets"]) {
         if (!asset.is_object() || !asset.contains("name") || !asset.contains("browser_download_url")) {
             continue;
@@ -223,57 +225,95 @@ static void CheckPrivateUpdates() {
         std::string Name = asset["name"].get<std::string>();
         std::string Url = asset["browser_download_url"].get<std::string>();
         if (Name == "BeamMP.zip") {
-            std::string ZipBytes = HTTP::Get(Url);
-            if (!ZipBytes.empty()) {
-                fs::path TmpZip = GetBP() / "BeamMP.zip.new";
-                fs::path DstZip = GetBP() / "BeamMP.zip";
-                {
-                    std::ofstream out(TmpZip, std::ios::binary | std::ios::trunc);
-                    out.write(ZipBytes.data(), static_cast<std::streamsize>(ZipBytes.size()));
-                }
-                std::error_code ec;
-                fs::rename(TmpZip, DstZip, ec);
-                if (ec) {
-                    warn("AutoUpdate: failed to replace BeamMP.zip: " + ec.message());
-                } else {
-                    info("AutoUpdate: updated BeamMP.zip (" + std::to_string(ZipBytes.size()) + " bytes)");
-                }
+            anyAssetMatched = true;
+            std::string ZipBytes = HTTP::Get(Url, 120);
+            if (ZipBytes.size() <= 100 || ZipBytes[0] != 'P' || ZipBytes[1] != 'K') {
+                warn("AutoUpdate: downloaded BeamMP.zip is empty or invalid, skipping.");
+                allOk = false;
+                continue;
+            }
+            fs::path TmpZip = GetBP() / "BeamMP.zip.new";
+            fs::path DstZip = GetBP() / "BeamMP.zip";
+            bool writeOk = false;
+            {
+                std::ofstream out(TmpZip, std::ios::binary | std::ios::trunc);
+                out.write(ZipBytes.data(), static_cast<std::streamsize>(ZipBytes.size()));
+                out.flush();
+                writeOk = out.good();
+            }
+            if (!writeOk) {
+                warn("AutoUpdate: failed writing BeamMP.zip.new");
+                std::error_code rmEc;
+                fs::remove(TmpZip, rmEc);
+                allOk = false;
+                continue;
+            }
+            std::error_code ec;
+            fs::rename(TmpZip, DstZip, ec);
+            if (ec) {
+                warn("AutoUpdate: failed to replace BeamMP.zip: " + ec.message());
+                allOk = false;
+            } else {
+                info("AutoUpdate: updated BeamMP.zip (" + std::to_string(ZipBytes.size()) + " bytes)");
             }
         }
 #if defined(_WIN32)
         else if (Name == "BeamMP-Launcher.exe") {
-            std::string ExeBytes = HTTP::Get(Url);
-            if (!ExeBytes.empty()) {
-                fs::path CurExe = options.executable_name.empty() ? (GetBP() / GetEN()) : fs::absolute(Utils::ToWString(options.executable_name));
-                fs::path NewExe = CurExe.parent_path() / "new_launcher.exe";
-                fs::path BackExe = CurExe.parent_path() / "BeamMP-Launcher.back";
-                {
-                    std::ofstream out(NewExe, std::ios::binary | std::ios::trunc);
-                    out.write(ExeBytes.data(), static_cast<std::streamsize>(ExeBytes.size()));
-                }
-                std::error_code ec;
-                fs::remove(BackExe, ec);
-                ec.clear();
-                fs::rename(CurExe, BackExe, ec);
+            anyAssetMatched = true;
+            std::string ExeBytes = HTTP::Get(Url, 120);
+            if (ExeBytes.size() <= 100000 || ExeBytes[0] != 'M' || ExeBytes[1] != 'Z') {
+                warn("AutoUpdate: downloaded BeamMP-Launcher.exe is empty or invalid PE, skipping.");
+                allOk = false;
+                continue;
+            }
+            fs::path CurExe = options.executable_name.empty() ? (GetBP() / GetEN()) : fs::absolute(Utils::ToWString(options.executable_name));
+            fs::path NewExe = CurExe.parent_path() / "new_launcher.exe";
+            fs::path BackExe = CurExe.parent_path() / "BeamMP-Launcher.back";
+            bool writeOk = false;
+            {
+                std::ofstream out(NewExe, std::ios::binary | std::ios::trunc);
+                out.write(ExeBytes.data(), static_cast<std::streamsize>(ExeBytes.size()));
+                out.flush();
+                writeOk = out.good();
+            }
+            if (!writeOk) {
+                warn("AutoUpdate: failed writing new_launcher.exe");
+                std::error_code rmEc;
+                fs::remove(NewExe, rmEc);
+                allOk = false;
+                continue;
+            }
+            std::error_code ec;
+            fs::remove(BackExe, ec);
+            ec.clear();
+            fs::rename(CurExe, BackExe, ec);
+            if (!ec) {
+                fs::rename(NewExe, CurExe, ec);
                 if (!ec) {
-                    fs::rename(NewExe, CurExe, ec);
-                    if (!ec) {
-                        info("AutoUpdate: updated launcher to " + LatestTag);
-                        updatedExe = true;
-                    } else {
-                        error("AutoUpdate: failed moving new launcher in place: " + ec.message());
-                    }
+                    info("AutoUpdate: updated launcher to " + LatestTag);
+                    updatedExe = true;
                 } else {
-                    warn("AutoUpdate: could not rename current launcher: " + ec.message());
+                    error("AutoUpdate: failed moving new launcher in place: " + ec.message());
+                    std::error_code rollbackEc;
+                    fs::rename(BackExe, CurExe, rollbackEc);
+                    if (rollbackEc) {
+                        error("AutoUpdate: rollback failed: " + rollbackEc.message());
+                    }
+                    allOk = false;
                 }
+            } else {
+                warn("AutoUpdate: could not rename current launcher: " + ec.message());
+                allOk = false;
             }
         }
 #endif
     }
 
-    {
+    if (anyAssetMatched && allOk) {
         std::ofstream vf(VerFile, std::ios::trunc);
         vf << LatestTag;
+    } else if (!allOk) {
+        warn("AutoUpdate: incomplete update, keeping previous version.txt");
     }
     if (updatedExe) {
         URelaunch();

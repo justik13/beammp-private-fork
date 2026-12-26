@@ -232,7 +232,7 @@ end
 -- @usage MPCoreNetwork.sendBeamMPInfo()
 local function sendBeamMPInfo()
 	local servers = jsonDecode(serverList)
-	if not servers or tableIsEmpty(servers) then return log('M', 'No server list.') end
+	if not servers then return log('M', 'No server list.') end
 	guihooks.trigger('onBeamMPServerListReceived', servers) -- server list
 	local p, s = 0, 0
 	for _,server in pairs(servers) do

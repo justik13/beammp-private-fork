@@ -28,7 +28,7 @@ function vectorSmoothing:get(sample, dt)
 end
 
 function vectorSmoothing:set(sample)
-  self.state = sample
+  self.state:set(sample)
 end
 
 function vectorSmoothing:reset()
@@ -188,10 +188,12 @@ end
 local function applyRemoteState(tim, ping, px, py, pz, vx, vy, vz, qx, qy, qz, qw, rvx, rvy, rvz, isClockSynced, localServerMs, isTp)
 	local simspeedfraction = 1 / simSpeedReal
 	if not tim then return end
-	if not isTp and remoteData.timer > tim and (remoteData.timer - tim) < 3 then return end
+	local wantClockSynced = (isClockSynced and localServerMs ~= nil)
+	local syncChanged = (remoteData.timer >= 0) and (remoteData.clockSynced ~= wantClockSynced)
+	if not isTp and not syncChanged and remoteData.timer > tim and (remoteData.timer - tim) < 3 then return end
 
 	local remoteDT = max(tim - remoteData.timer, 0.001)
-	if isTp or remoteData.timer < 0 or (remoteData.timer - tim) > 3 then
+	if isTp or syncChanged or remoteData.timer < 0 or (remoteData.timer - tim) > 3 then
 		remoteDT = 0.016
 	end
 
@@ -466,17 +468,24 @@ local function getVehicleRotation()
 	rvel:setScaled(simSpeedReal)
 
 	local ev = electrics and electrics.values or {}
-	local steer = ev.steering or ev.steering_input or 0
-	if v.data and v.data.input and v.data.input.steeringWheelLock then
-		steer = -steer / v.data.input.steeringWheelLock
+	local steer = 0
+	if ev.steering ~= nil then
+		local lock = (v.data and v.data.input and v.data.input.steeringWheelLock) or 0
+		if lock ~= 0 then
+			steer = -ev.steering / lock
+		else
+			steer = ev.steering_input or 0
+		end
+	else
+		steer = ev.steering_input or 0
 	end
 	local thr = ev.throttle or ev.throttle_input or 0
 	local brk = ev.brake or ev.brake_input or 0
 	local clt = ev.clutch or ev.clutch_input or 0
 	local flags = 0
 	if (ev.brakelights or 0) > 0.5 or brk > 0.05 then flags = flags + 4 end
-	if (ev.signal_left_input or ev.signal_L or 0) > 0.5 then flags = flags + 8 end
-	if (ev.signal_right_input or ev.signal_R or 0) > 0.5 then flags = flags + 16 end
+	if (ev.signal_left_input or 0) > 0.5 then flags = flags + 8 end
+	if (ev.signal_right_input or 0) > 0.5 then flags = flags + 16 end
 	if (ev.lights_state or ev.lights or 0) == 1 then flags = flags + 32 end
 	if (ev.lights_state or ev.lights or 0) >= 2 then flags = flags + 64 end
 	if (ev.parkingbrake or ev.parkingbrake_input or 0) > 0.5 then flags = flags + 128 end

@@ -1,0 +1,26 @@
+# Ready-to-copy ServerConfig.toml for BeamMP Private Fork (Ubuntu 24.04 VPS)
+# Place at ~/beammp/ServerConfig.toml and open port 30814 TCP+UDP in firewall.
+
+[General]
+# Unused in this private fork (leave empty).
+AuthKey = ""
+LogChat = true
+Debug = false
+Private = true
+InformationPacket = true
+AllowGuests = true
+IP = "::"
+Port = 30814
+Name = "Private Drift Server"
+Tags = "Drift,Private"
+MaxCars = 5
+MaxPlayers = 8
+Map = "/levels/whsd/info.json"
+Description = "Private BeamMP fork server (0-MB external mod manifest)"
+ResourceFolder = "Resources"
+# Optional password required to join. Leave empty to disable.
+Password = ""
+
+[Misc]
+ImScaredOfUpdates = true
+UpdateReminderTime = "30d"

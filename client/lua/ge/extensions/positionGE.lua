@@ -63,6 +63,7 @@ local clockSyncSamples = 0
 local rttHistory = {}
 local rttHistIdx = 1
 local RTT_HIST_SIZE = 8
+local wasConnected = false
 
 -- Per-vehicle outbound state
 local sendSeq = {}
@@ -242,9 +243,13 @@ local function deliverBinaryToVE(serverVehicleID, item, tpFlag)
 			veh:queueLuaCommand("MPVehicleVE.setVehicleType('R')")
 			veh.mpVehicleType = 'R'
 		end
+		local effFlags = item.flags
+		if not clockSynced then
+			effFlags = bit.band(effFlags, bit.bnot(0x02))
+		end
 		local flat = string.format(
 			"B|%.3f|%d|%.2f|%.4f,%.4f,%.4f|%.4f,%.4f,%.4f|%.5f,%.5f,%.5f,%.5f|%.4f,%.4f,%.4f|%.4f,%.3f,%.3f,%.3f|%d|%d|%d|%.3f",
-			item.sendMs, item.flags, item.simSpeed,
+			item.sendMs, effFlags, item.simSpeed,
 			item.px, item.py, item.pz,
 			item.vx, item.vy, item.vz,
 			item.qx, item.qy, item.qz, item.qw,
@@ -326,7 +331,7 @@ local function getOrCreateBuf(serverVehicleID)
 			senderRttMs = 0,
 			kind = 0,
 			gen = 0,
-			lastArrMs = nowMs(),
+			lastArrMs = nil,
 		}
 		jbuf[serverVehicleID] = st
 	end
@@ -353,8 +358,10 @@ local function handleBinaryPos(rawData)
 
 	local st = getOrCreateBuf(serverVehicleID)
 	local genChanged = (st.lastGen ~= nil and st.lastGen ~= gen)
+	local streamReset = (st.lastArrMs ~= nil and (arrMs - st.lastArrMs) > 2000)
+		or (st.lastSeq ~= nil and seq <= 5 and st.lastSeq > 100)
 
-	if st.lastSeq ~= nil and not isTeleport and not genChanged then
+	if st.lastSeq ~= nil and not isTeleport and not genChanged and not streamReset then
 		local diff = (seq - st.lastSeq)
 		if diff <= 0 then
 			if diff > -2147483648 then
@@ -375,7 +382,7 @@ local function handleBinaryPos(rawData)
 	st.lastArrMs = arrMs
 
 	local transit = arrMs - sendMs
-	if st.lastTransit ~= nil and not isTeleport and not genChanged then
+	if st.lastTransit ~= nil and not isTeleport and not genChanged and not streamReset then
 		local d = math.abs(transit - st.lastTransit)
 		if d < 500 then
 			st.jitterMs = st.jitterMs + (d - st.jitterMs) / 16.0
@@ -409,7 +416,7 @@ local function handleBinaryPos(rawData)
 		gen = gen,
 	}
 
-	if isTeleport or genChanged then
+	if isTeleport or genChanged or streamReset then
 		st.ring = {}
 		st.head = 1
 		st.tail = 1
@@ -422,6 +429,12 @@ local function handleBinaryPos(rawData)
 	local targetBufMs = clamp(st.jitterMs * 1.5, 0, 45)
 	st.lastBufMs = targetBufMs
 	if targetBufMs <= 1.5 then
+		if st.count > 0 then
+			st.ring = {}
+			st.head = 1
+			st.tail = 1
+			st.count = 0
+		end
 		deliverBinaryToVE(serverVehicleID, item, 0)
 		return
 	end
@@ -522,14 +535,51 @@ local function onPreRender(dt)
 				break
 			end
 		end
-		if (tNow - st.lastArrMs) > 60000 then
+		if st.lastArrMs ~= nil and (tNow - st.lastArrMs) > 60000 then
 			jbuf[serverVehicleID] = nil
+		end
+	end
+end
+
+local function syncBinaryModeToVE()
+	local useBin = settings.getValue("useBinaryPos")
+	if useBin == nil then useBin = true end
+	be:queueAllObjectLua("if MPInputsVE and MPInputsVE.setBinaryMode then MPInputsVE.setBinaryMode(" .. (useBin and "true" or "false") .. ") end")
+end
+
+local function resetSessionState()
+	jbuf = {}
+	sendSeq = {}
+	tpBurstLeft = {}
+	localMeta = {}
+	rttHistory = {}
+	rttHistIdx = 1
+	clockOffsetMs = 0
+	clockRttMs = 0
+	clockSynced = false
+	clockSyncSamples = 0
+	clockSyncTimer = 0
+	M.posSmoother = jbuf
+end
+
+local function onVehicleDestroyed(gameVehicleID)
+	if MPVehicleGE and MPVehicleGE.getServerVehicleID then
+		local svid = MPVehicleGE.getServerVehicleID(gameVehicleID)
+		if svid then
+			jbuf[svid] = nil
+			sendSeq[svid] = nil
+			tpBurstLeft[svid] = nil
+			localMeta[svid] = nil
 		end
 	end
 end
 
 local function onUpdate(dtReal, dtSim, dtRaw)
 	if MPGameNetwork and MPGameNetwork.launcherConnected() then
+		if not wasConnected then
+			wasConnected = true
+			syncBinaryModeToVE()
+		end
 		setActualSimSpeed(dtSim / dtRaw)
 		local simSpeed = simTimeAuthority.getReal() * (simTimeAuthority.getPause() and 0 or 1)
 		if targetGameSpeed ~= simSpeed then
@@ -564,8 +614,13 @@ local function onUpdate(dtReal, dtSim, dtRaw)
 			end
 		end
 	else
-		clockSynced = false
-		clockSyncSamples = 0
+		if wasConnected then
+			wasConnected = false
+			resetSessionState()
+		else
+			clockSynced = false
+			clockSyncSamples = 0
+		end
 	end
 end
 
@@ -590,7 +645,7 @@ local function getTelemetry()
 end
 
 local function onSettingsChanged()
-	-- kept for compatibility
+	syncBinaryModeToVE()
 end
 
 M.applyPos                    = applyPos
@@ -612,6 +667,8 @@ M.getTelemetry                = getTelemetry
 M.onPreRender                 = onPreRender
 M.onUpdate                    = onUpdate
 M.onSettingsChanged           = onSettingsChanged
+M.onBeamMPServerLeave         = resetSessionState
+M.onVehicleDestroyed          = onVehicleDestroyed
 M.posSmoother                 = jbuf
 M.onInit = function() setExtensionUnloadMode(M, "manual") end
 

@@ -1,4 +1,4 @@
-# BeamMP Private Fork (MVP — Этап 1)
+# BeamMP Private Fork
 
 Независимый приватный форк **BeamMP** (`server/`, `launcher/`, `client/`) под небольшой сервер на **Ubuntu 24.04 x86_64** (до 5 человек) и клиентов на **Windows x64**. Лицензия: **AGPL-3.0** (см. [LICENSE](LICENSE)).
 
@@ -15,14 +15,14 @@
   - Исправлен баг области видимости `connectRetryTimer` в `MPGameNetwork.lua`.
 - **Этап 2 — сеть, часы, бинарный UDP `'Zb'` и дрифт-тюнинг:**
   - Синхронизация часов по серверному пакету `'t'` (`GetServerTimeMS`) с NTP-фильтром по минимальному RTT (окно 8 сэмплов).
-  - Компактный **84-байтный бинарный пакет `'Zb'`** по UDP (`BinaryPosPacket`) вместо ~280-байтного JSON `'Zp'`, с монотонным `seq`, `kind`, `ownerId`, `generation`, флагом телепорта и **полным состоянием** руля, газа, тормоза, сцепления, ручника, стоп-сигналов, поворотников и фар (потеря одного UDP-пакета не вызывает «залипания»).
+  - Компактный **84-байтный бинарный пакет `'Zb'`** по UDP (`BinaryPosPacket`) вместо ~280-байтного JSON `'Zp'`, с монотонным `seq`, `kind`, `ownerId`, `generation`, флагом телепорта и **полным состоянием** руля, газа, тормоза, сцепления, ручника и стоп-сигналов (поворотники, фары, передачи и гудок остаются надёжными на TCP без конфликтов; в TCP `'Vi'` основные оси `s/t/b/p/c` пропускаются при активном `useBinaryPos`).
   - Настраиваемая частота отправки `positionSyncHz` (по умолчанию **60 Гц**, диапазон 20–100).
   - Адаптивный 4-слотовый jitter-буфер на каждого соседа (вместо двойного JSON `POSSMOOTHER`) и демпфирование квадратичного члена `0.5·acc·t²` при высоком `|rvel|` в `positionVE.lua` + `maxPredictAhead = 0.18 с`.
   - Живая телеметрия в `MPDebug.showUI()`: статус часов, RTT, offset, send Hz, а также таблица по каждой машине (`Hz`, `Jitter`, `Loss%`, `Buf`, `Kind/Gen/RTT`).
 - **Этап 3 — задел под трафик и автообновление:**
-  - **Unreliable UDP-события для Lua-плагинов:** `TriggerServerEventUnreliable(name, data)` (клиент) и `MP.TriggerClientEventUnreliable(playerId, name, data)` (сервер) — до ~1300 байт летят по UDP, крупнее автоматически падают на TCP.
+  - **Unreliable UDP-события для Lua-плагинов:** `TriggerServerEventUnreliable(name, data)` (клиент) и `MP.TriggerClientEventUnreliable(playerId, name, data)` (сервер) — до `1200` байт летят по UDP (буфер приёма на сервере расширен до `2048` байт), крупнее автоматически падают на TCP.
   - **Метаданные сущности:** `MP.SetVehicleMeta(pid, vid, "player"|"traffic"|"prop", ownerId, generation)` и `MP.GetVehicleMeta(pid, vid)`.
-  - **Автообновление с GitHub Releases:** опциональные поля `"AutoUpdate"` (`false` по умолчанию) и `"UpdateRepo"` (`"justik13/beammp-private-fork"`) в `Launcher.cfg` + job `release` в CI по тегам `v*`.
+  - **Автообновление с GitHub Releases:** опциональные поля `"AutoUpdate"` (`false` по умолчанию в коде, `true` в шаблоне `templates/Launcher.example.cfg`) и `"UpdateRepo"` (`"justik13/beammp-private-fork"`) в `Launcher.cfg` + job `release` в CI по тегам `v*`. Проверяет HTTP `2xx`, сигнатуры `PK`/`MZ`, делает откат при ошибке переименования и пишет `version.txt` только при полном успехе.
   - Локальный HTTP-прокси в `launcher/src/Network/Http.cpp` полностью отвязан от `backend.beammp.com` / `forum.beammp.com`; удалены неиспользуемые `CheckName`, `CheckThumbprint`, `VerifySignature`, старый `CheckForUpdates`.
 
 ## Структура репозитория
@@ -30,9 +30,15 @@
 - `server/` — форк `BeamMP-Server` (C++20 + Lua 5.3.5) с подмодулями `deps/commandline`, `deps/toml11`
 - `launcher/` — форк `BeamMP-Launcher` (C++20, Windows)
 - `client/` — форк клиентского Lua-мода `BeamMP`
+- `templates/` — готовые примеры `ServerConfig.example.toml` и `Launcher.example.cfg`
 - `tools/gen_manifest.py` — генератор `mods.json` с SHA-256 для VPS
 - `tools/pack_client.py` — сборщик `dist/BeamMP.zip`
 - `.github/workflows/build.yml` — сборка Linux-сервера, Windows-лаунчера и `BeamMP.zip` в GitHub Actions
+
+## Готовые сборки (GitHub Releases)
+
+Актуальные бинарники (`BeamMP-Server-ubuntu24.04-x86_64`, `BeamMP-Launcher.exe`, `BeamMP.zip`, `gen_manifest.py`) публикуются в разделе **Releases** репозитория:
+https://github.com/justik13/beammp-private-fork/releases
 
 ## Запуск сервера на VPS (Ubuntu 24.04 x86_64)
 
@@ -45,7 +51,7 @@ chmod +x ~/beammp/BeamMP-Server
 cd ~/beammp && ./BeamMP-Server
 ```
 
-В `ServerConfig.toml` (раздел `[General]`):
+В `ServerConfig.toml` (можно скопировать [templates/ServerConfig.example.toml](templates/ServerConfig.example.toml), раздел `[General]`):
 ```toml
 Port = 30814
 Private = true
@@ -79,12 +85,14 @@ BeamMP-Private/
 └── Resources/            (сюда друзья закидывают полученные от вас .zip моды)
 ```
 
-Пример `Launcher.cfg`:
+Пример `Launcher.cfg` (можно скопировать [templates/Launcher.example.cfg](templates/Launcher.example.cfg)):
 ```json
 {
     "Port": 4444,
     "Nickname": "FriendNick",
     "ServerPassword": "ваш_пароль_или_пусто",
+    "AutoUpdate": true,
+    "UpdateRepo": "justik13/beammp-private-fork",
     "Build": "Default",
     "CachingDirectory": "./Resources"
 }

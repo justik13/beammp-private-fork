@@ -115,10 +115,10 @@ void TClient::SetCarPosition(int Ident, const std::string& Data) {
     mVehiclePosition[size_t(Ident)] = Data;
 }
 
-bool TClient::AcceptPositionSeq(int Ident, uint32_t Seq) {
+bool TClient::AcceptPositionSeq(int Ident, uint32_t Seq, bool ForceAccept) {
     std::unique_lock lock(mVehiclePositionMutex);
     auto it = mVehicleLastSeq.find(Ident);
-    if (it == mVehicleLastSeq.end() || Seq == 0) {
+    if (ForceAccept || it == mVehicleLastSeq.end() || Seq == 0) {
         mVehicleLastSeq[Ident] = Seq;
         return true;
     }

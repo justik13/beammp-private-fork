@@ -64,7 +64,7 @@ public:
     bool SetCarMeta(int Ident, const TVehicleMeta& Meta);
     std::optional<TVehicleMeta> GetCarMeta(int Ident);
     void SetCarPosition(int Ident, const std::string& Data);
-    bool AcceptPositionSeq(int Ident, uint32_t Seq);
+    bool AcceptPositionSeq(int Ident, uint32_t Seq, bool ForceAccept = false);
     TVehicleDataLockPair GetAllCars();
     void SetName(const std::string& Name) { mName = Name; }
     void SetRoles(const std::string& Role) { mRole = Role; }

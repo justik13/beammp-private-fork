@@ -171,7 +171,7 @@ std::pair<bool, std::string> LuaAPI::MP::TriggerClientEvent(int PlayerID, const 
 std::pair<bool, std::string> LuaAPI::MP::TriggerClientEventUnreliable(int PlayerID, const std::string& EventName, const sol::object& DataObj) {
     std::string Data = DataObj.as<std::string>();
     std::string Packet = "u:" + EventName + ":" + Data;
-    const bool useTcp = Packet.size() > 1300;
+    const bool useTcp = Packet.size() > 1200;
     if (PlayerID == -1) {
         LuaAPI::MP::Engine->Network().SendToAll(nullptr, StringToVector(Packet), true, useTcp);
         return { true, "" };

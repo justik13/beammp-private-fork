@@ -22,6 +22,14 @@ local remoteGear
 local unsupportedPowertrainDevice = false
 local unsupportedPowertrainGearbox = false
 local disableGhostInputs = false
+local binaryInputsEnabled = true
+local binaryControlledInputs = {
+	steering = true,
+	throttle = true,
+	brake = true,
+	parkingbrake = true,
+	clutch = true,
+}
 -- ============= VARIABLES =============
 
 local translationTable = {
@@ -101,6 +109,9 @@ local shortName = {
 local function getInputs()
 	local inputsToSend = {}
 	for inputName, _ in pairs(input.state) do
+		if binaryInputsEnabled and binaryControlledInputs[inputName] then
+			goto continue_input
+		end
 		local state = electrics.values[inputName] or electrics.values[inputName.."_input"] -- the electric is the most accurate place to get the input value, the state.val is different with different filters and using the smoother states causes wrong inputs in arcade mode
 		if state then
 			if inputName == "steering" then
@@ -123,6 +134,7 @@ local function getInputs()
 				lastInputs[inputName] = state
 			end
 		end
+		::continue_input::
 	end
 
 	if electrics.values.gear ~= lastInputs.g or periodicGearSyncTimer >= 5 then -- sending the gear every 5 seconds for when a car is spawned after it's been put into gear
@@ -231,11 +243,16 @@ local function applyUdpInputs(s, t, b, p, c)
 	if c ~= nil then storeTargetValue("clutch", c) end
 end
 
+local function setBinaryMode(enabled)
+	binaryInputsEnabled = enabled ~= false
+end
+
 M.updateGFX = updateGFX
 M.onReset = onReset
 M.getInputs   = getInputs
 M.applyInputs = applyInputs
 M.applyUdpInputs = applyUdpInputs
+M.setBinaryMode = setBinaryMode
 M.onExtensionLoaded = onExtensionLoaded
 
 

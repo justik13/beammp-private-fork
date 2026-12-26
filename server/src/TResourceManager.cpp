@@ -118,7 +118,7 @@ void TResourceManager::RefreshFiles() {
 
     std::string Path = Application::Settings.getAsString(Settings::Key::General_ResourceFolder) + "/Client";
 
-    nlohmann::json modsDB;
+    nlohmann::json modsDB = nlohmann::json::object();
 
     if (std::filesystem::exists(Path + "/mods.json")) {
         try {
@@ -130,6 +130,9 @@ void TResourceManager::RefreshFiles() {
         } catch (const std::exception& e) {
             beammp_errorf("Failed to load mods.json: {}", e.what());
         }
+    }
+    if (!modsDB.is_object()) {
+        modsDB = nlohmann::json::object();
     }
 
     for (const auto& entry : fs::directory_iterator(Path)) {

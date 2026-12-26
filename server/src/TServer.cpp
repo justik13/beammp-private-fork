@@ -338,7 +338,7 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
 
             const int vidInt = static_cast<int>(pkt.vid);
             const bool isTeleport = (pkt.flags & 0x01u) != 0;
-            if (!isTeleport && !LockedClient->AcceptPositionSeq(vidInt, pkt.seq)) {
+            if (!LockedClient->AcceptPositionSeq(vidInt, pkt.seq, isTeleport)) {
                 return;
             }
 
@@ -760,4 +760,42 @@ TEST_CASE("BinaryPosPacket layout and roundtrip") {
     CHECK_EQ(dst.steerQ, -16384);
     CHECK_EQ(dst.throttleQ, 200u);
     CHECK_EQ(dst.senderRttMs, 45u);
+}
+
+TEST_CASE("AcceptPositionSeq ordering, wraparound, and teleport") {
+    auto shouldAccept = [](std::optional<uint32_t>& last, uint32_t seq, bool forceAccept) {
+        if (forceAccept || !last.has_value() || seq == 0) {
+            last = seq;
+            return true;
+        }
+        const int32_t diff = static_cast<int32_t>(seq - *last);
+        if (diff > 0) {
+            last = seq;
+            return true;
+        }
+        return false;
+    };
+
+    std::optional<uint32_t> last;
+    CHECK(shouldAccept(last, 10, false));
+    CHECK_EQ(*last, 10u);
+    CHECK_FALSE(shouldAccept(last, 10, false)); // duplicate
+    CHECK_FALSE(shouldAccept(last, 9, false));  // out-of-order stale
+    CHECK(shouldAccept(last, 11, false));
+    CHECK_EQ(*last, 11u);
+
+    // uint32 wraparound
+    last = 0xFFFFFFFEu;
+    CHECK(shouldAccept(last, 0xFFFFFFFFu, false));
+    CHECK(shouldAccept(last, 1u, false));
+    CHECK_EQ(*last, 1u);
+
+    // teleport forces accept and updates last
+    CHECK(shouldAccept(last, 500u, true));
+    CHECK_EQ(*last, 500u);
+    CHECK_FALSE(shouldAccept(last, 499u, false));
+    CHECK(shouldAccept(last, 501u, false));
+    CHECK(shouldAccept(last, 2u, true)); // teleport reset to smaller seq
+    CHECK_EQ(*last, 2u);
+    CHECK(shouldAccept(last, 3u, false));
 }

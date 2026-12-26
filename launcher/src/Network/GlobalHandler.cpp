@@ -79,7 +79,7 @@ void ServerSend(std::string Data, bool Rel) {
         if (C == 'N' || C == 'W' || C == 'Y' || C == 'V' || C == 'E' || C == 'C' || C == 't')
             Rel = true;
     }
-    if (C == 'u' && DLen > 1300) {
+    if (C == 'u' && DLen > 1200) {
         Rel = true;
     }
     if (C != 'u' && C != 'Z' && compressBound(Data.size()) > 1024) {

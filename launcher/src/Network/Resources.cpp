@@ -462,7 +462,7 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
         }
         auto FileName = std::filesystem::path(ModInfoIter->FileName).stem().string() + "-" + ModInfoIter->Hash.substr(0, 8) + std::filesystem::path(ModInfoIter->FileName).extension().string();
         auto PathToSaveTo = (CachingDirectory / FileName);
-        if (fs::exists(PathToSaveTo) && Utils::GetSha256HashReallyFastFile(PathToSaveTo) == ModInfoIter->Hash) {
+        if (fs::exists(PathToSaveTo) && Utils::GetSha256HashReallyFastFile(PathToSaveTo.native()) == ModInfoIter->Hash) {
             debug("Mod '" + FileName + "' found in cache");
             UpdateUl(false, std::to_string(ModNo) + "/" + std::to_string(TotalMods) + ": " + ModInfoIter->FileName);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -479,7 +479,7 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
 #endif
                 debug("Mod name: " + modname);
                 auto name = std::filesystem::path(GetGamePath()) / "mods/multiplayer" / modname;
-                std::string tmp_name = name.string();
+                fs::path tmp_name = name;
                 tmp_name += ".tmp";
 
                 fs::copy_file(PathToSaveTo, tmp_name, fs::copy_options::overwrite_existing);
@@ -493,7 +493,7 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
             WaitForConfirm();
             continue;
         } else if (auto OldCachedPath = CachingDirectory / std::filesystem::path(ModInfoIter->FileName).filename();
-                   fs::exists(OldCachedPath) && Utils::GetSha256HashReallyFastFile(OldCachedPath) == ModInfoIter->Hash) {
+                   fs::exists(OldCachedPath) && Utils::GetSha256HashReallyFastFile(OldCachedPath.native()) == ModInfoIter->Hash) {
             debug("Mod '" + ModInfoIter->FileName + "' found in Resources/, installing directly without duplicating cache");
             UpdateUl(false, std::to_string(ModNo) + "/" + std::to_string(TotalMods) + ": " + ModInfoIter->FileName);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -513,7 +513,7 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
 
                 debug("Mod name: " + modname);
                 auto name = std::filesystem::path(GetGamePath()) / "mods/multiplayer" / modname;
-                std::string tmp_name = name.string();
+                fs::path tmp_name = name;
                 tmp_name += ".tmp";
 
                 fs::copy_file(OldCachedPath, tmp_name, fs::copy_options::overwrite_existing);
@@ -530,7 +530,9 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
 
         if (ModInfoIter->Protected) {
             std::string expectedShort = ModInfoIter->Hash.size() >= 8 ? ModInfoIter->Hash.substr(0, 8) : ModInfoIter->Hash;
-            std::string message = "Missing or outdated mod '" + ModInfoIter->FileName + "'. Place the exact .zip into: " + fs::absolute(CachingDirectory).string() + " (expected sha256: " + expectedShort + "...)";
+            auto dirU8 = fs::absolute(CachingDirectory).u8string();
+            std::string dirUtf8(dirU8.begin(), dirU8.end());
+            std::string message = "Missing or outdated mod '" + ModInfoIter->FileName + "'. Place the exact .zip into: " + dirUtf8 + " (expected sha256: " + expectedShort + "...)";
 
             error(message);
             UUl(message);

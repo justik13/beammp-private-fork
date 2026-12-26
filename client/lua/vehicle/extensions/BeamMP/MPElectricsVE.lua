@@ -498,37 +498,10 @@ end
 
 
 
-local lastUdpSigL = 0
-local lastUdpSigR = 0
-local lastUdpLightsState = -1
 local function applyUdpLights(flags)
 	if v.mpVehicleType ~= 'R' or not electrics or not electrics.values then return end
 	local brakeLight = (math.floor(flags / 4) % 2) == 1
-	local sigL = (math.floor(flags / 8) % 2) == 1 and 1 or 0
-	local sigR = (math.floor(flags / 16) % 2) == 1 and 1 or 0
-	local lowBeam = (math.floor(flags / 32) % 2) == 1
-	local highBeam = (math.floor(flags / 64) % 2) == 1
-
 	electrics.values.brakelights = brakeLight and 1 or 0
-
-	if sigL ~= lastUdpSigL or sigR ~= lastUdpSigR then
-		lastUdpSigL = sigL
-		lastUdpSigR = sigR
-		if electrics.set_warn_signal then electrics.set_warn_signal(0) end
-		if sigL == 1 and sigR == 1 then
-			if electrics.set_warn_signal then electrics.set_warn_signal(1) end
-		elseif sigL == 1 then
-			if electrics.toggle_left_signal then electrics.toggle_left_signal() end
-		elseif sigR == 1 then
-			if electrics.toggle_right_signal then electrics.toggle_right_signal() end
-		end
-	end
-
-	local targetLights = highBeam and 2 or (lowBeam and 1 or 0)
-	if targetLights ~= lastUdpLightsState then
-		lastUdpLightsState = targetLights
-		if electrics.setLightsState then electrics.setLightsState(targetLights) end
-	end
 end
 
 M.onExtensionLoaded    = onExtensionLoaded
