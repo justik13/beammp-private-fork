@@ -1,0 +1,10 @@
+build/
+dist/
+vcpkg/
+out/
+.vs/
+__pycache__/
+*.pyc
+server/bin/
+launcher/build*/
+*.zip

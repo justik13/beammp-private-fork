@@ -1,0 +1,108 @@
+# BeamMP Private Fork (MVP — Этап 1)
+
+Независимый приватный форк **BeamMP** (`server/`, `launcher/`, `client/`) под небольшой сервер на **Ubuntu 24.04 x86_64** (до 5 человек) и клиентов на **Windows x64**. Лицензия: **AGPL-3.0** (см. [LICENSE](LICENSE)).
+
+## Что изменено относительно официального BeamMP
+
+- **Полная независимость от бэкенда BeamMP:**
+  - `server/`: убраны обязательный `AuthKey`, heartbeat и запросы к `backend.beammp.com` / `auth.beammp.com` (`/pkToUser`). Вместо них — простой вход по нику (валидация длины и спецсимволов) + опциональный `Password` в `ServerConfig.toml`.
+  - `launcher/`: убраны логин через `auth.beammp.com`, `CheckLocalKey()`, автообновление, `CheckName()` (переименование exe) и `CheckThumbprint()`. Ник и пароль задаются в `Launcher.cfg`. Локальный `BeamMP.zip` рядом с лаунчером автоматически копируется в `mods/multiplayer/BeamMP.zip` (с проверкой SHA-256). Убран `abort()` при пакете `Zp > 500` байт (теперь только предупреждение при `> 1400` байт).
+- **0 МБ тяжёлых модов на VPS (строгий манифест `mods.json`):**
+  - `server/src/TResourceManager.cpp` поддерживает записи `mods.json` с `"external": true` / `"protected": true` **без физических `.zip`-файлов на диске сервера**.
+  - Клиенты держат `.zip`-архивы локально в папке `Resources/` рядом с лаунчером. При заходе лаунчер сверяет SHA-256 каждого мода; если архив отсутствует или устарел — выводит точное имя файла и ожидаемый хэш.
+  - Мелкие скрипты (например, `WHSDTraffic.zip`) можно по-прежнему класть в `Resources/Client/` на VPS для автодокачки.
+- **Клиент (`client/`):**
+  - Исправлен баг области видимости `connectRetryTimer` в `MPGameNetwork.lua`.
+- **Этап 2 — сеть, часы, бинарный UDP `'Zb'` и дрифт-тюнинг:**
+  - Синхронизация часов по серверному пакету `'t'` (`GetServerTimeMS`) с NTP-фильтром по минимальному RTT (окно 8 сэмплов).
+  - Компактный **84-байтный бинарный пакет `'Zb'`** по UDP (`BinaryPosPacket`) вместо ~280-байтного JSON `'Zp'`, с монотонным `seq`, `kind`, `ownerId`, `generation`, флагом телепорта и **полным состоянием** руля, газа, тормоза, сцепления, ручника, стоп-сигналов, поворотников и фар (потеря одного UDP-пакета не вызывает «залипания»).
+  - Настраиваемая частота отправки `positionSyncHz` (по умолчанию **60 Гц**, диапазон 20–100).
+  - Адаптивный 4-слотовый jitter-буфер на каждого соседа (вместо двойного JSON `POSSMOOTHER`) и демпфирование квадратичного члена `0.5·acc·t²` при высоком `|rvel|` в `positionVE.lua` + `maxPredictAhead = 0.18 с`.
+  - Живая телеметрия в `MPDebug.showUI()`: статус часов, RTT, offset, send Hz, а также таблица по каждой машине (`Hz`, `Jitter`, `Loss%`, `Buf`, `Kind/Gen/RTT`).
+- **Этап 3 — задел под трафик и автообновление:**
+  - **Unreliable UDP-события для Lua-плагинов:** `TriggerServerEventUnreliable(name, data)` (клиент) и `MP.TriggerClientEventUnreliable(playerId, name, data)` (сервер) — до ~1300 байт летят по UDP, крупнее автоматически падают на TCP.
+  - **Метаданные сущности:** `MP.SetVehicleMeta(pid, vid, "player"|"traffic"|"prop", ownerId, generation)` и `MP.GetVehicleMeta(pid, vid)`.
+  - **Автообновление с GitHub Releases:** опциональные поля `"AutoUpdate"` (`false` по умолчанию) и `"UpdateRepo"` (`"justik13/beammp-private-fork"`) в `Launcher.cfg` + job `release` в CI по тегам `v*`.
+  - Локальный HTTP-прокси в `launcher/src/Network/Http.cpp` полностью отвязан от `backend.beammp.com` / `forum.beammp.com`; удалены неиспользуемые `CheckName`, `CheckThumbprint`, `VerifySignature`, старый `CheckForUpdates`.
+
+## Структура репозитория
+
+- `server/` — форк `BeamMP-Server` (C++20 + Lua 5.3.5) с подмодулями `deps/commandline`, `deps/toml11`
+- `launcher/` — форк `BeamMP-Launcher` (C++20, Windows)
+- `client/` — форк клиентского Lua-мода `BeamMP`
+- `tools/gen_manifest.py` — генератор `mods.json` с SHA-256 для VPS
+- `tools/pack_client.py` — сборщик `dist/BeamMP.zip`
+- `.github/workflows/build.yml` — сборка Linux-сервера, Windows-лаунчера и `BeamMP.zip` в GitHub Actions
+
+## Запуск сервера на VPS (Ubuntu 24.04 x86_64)
+
+```bash
+sudo apt update && sudo apt install -y liblua5.3-0
+mkdir -p ~/beammp/Resources/Client ~/beammp/Resources/Server
+# Скопируйте бинарник BeamMP-Server в ~/beammp/ и дайте права:
+chmod +x ~/beammp/BeamMP-Server
+# Первый запуск сгенерирует ServerConfig.toml (AuthKey можно оставить пустым):
+cd ~/beammp && ./BeamMP-Server
+```
+
+В `ServerConfig.toml` (раздел `[General]`):
+```toml
+Port = 30814
+Private = true
+MaxPlayers = 8
+MaxCars = 5
+Password = "ваш_пароль_или_пусто"
+Map = "/levels/whsd/info.json"
+ResourceFolder = "Resources"
+```
+
+Не забудьте открыть порт **`30814` TCP и UDP** в фаерволе (`ufw allow 30814/tcp && ufw allow 30814/udp`).
+
+## Генерация манифеста модов (`0 МБ` на VPS)
+
+На вашем ПК (где лежат все `.zip` моды):
+```bash
+python tools/gen_manifest.py "E:\BMP\server\Resources\Client" --out dist/mods.json
+```
+*(Если какой-то мелкий мод нужно оставить на VPS для автодокачки, добавьте `--auto-download WHSDTraffic.zip`.)*
+
+Полученный `mods.json` залейте на VPS в `~/beammp/Resources/Client/mods.json`. Сами `.zip`-файлы заливать на VPS не нужно — скиньте их друзьям (Яндекс.Диск / торрент / архив).
+
+## Настройка папки для друзей (Windows)
+
+Соберите одну папку для раздачи:
+```text
+BeamMP-Private/
+├── BeamMP-Launcher.exe   (артефакт build-launcher-windows)
+├── BeamMP.zip            (артефакт pack-client)
+├── Launcher.cfg
+└── Resources/            (сюда друзья закидывают полученные от вас .zip моды)
+```
+
+Пример `Launcher.cfg`:
+```json
+{
+    "Port": 4444,
+    "Nickname": "FriendNick",
+    "ServerPassword": "ваш_пароль_или_пусто",
+    "Build": "Default",
+    "CachingDirectory": "./Resources"
+}
+```
+Запуск: открыть `BeamMP-Launcher.exe`, в игре **Multiplayer → Direct Connect → `<IP_VPS>:30814`**.
+
+## Сборка
+
+На этом ПК нет локального C++-тулчейна (`cmake`/MSVC/`vcpkg`), поэтому сборка настроена в GitHub Actions (`.github/workflows/build.yml`):
+- `build-server-ubuntu24`: собирает `BeamMP-Server` под Ubuntu 24.04 и прогоняет `BeamMP-Server-tests`
+- `build-launcher-windows`: собирает статический `BeamMP-Launcher.exe`
+- `pack-client`: пакует `dist/BeamMP.zip`
+
+Локально:
+```bash
+python tools/pack_client.py
+```
+
+## Лицензия
+
+Проект является модифицированной версией BeamMP и распространяется по лицензии **AGPL-3.0**. При передаче сборок другим игрокам держите исходники вашей изменённой версии доступными для них (например, в GitHub-репозитории).

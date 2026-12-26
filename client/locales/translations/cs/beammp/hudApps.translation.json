@@ -1,0 +1,9 @@
+{
+  "ui.apps.categories.beammp": "BeamMP",
+  "ui.apps.beammp.playerlist.players": "Hráči",
+  "ui.apps.beammp.playerlist.copyname": "Zkopírovat jméno",
+  "ui.apps.beammp.playerlist.deleteAllVehicles": "Smazat všechna vozidla",
+  "ui.apps.beammp.playerlist.switchCameraTo": "Přepnout kameru na",
+  "ui.apps.beammp.playerlist.openProfile": "Otevřít profil",
+  "ui.apps.beammp.playerlist.error": "Žádní hráči...něco je špatně"
+}

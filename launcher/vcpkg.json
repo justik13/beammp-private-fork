@@ -1,0 +1,14 @@
+{
+  "dependencies": [
+    {
+      "name": "cpp-httplib",
+      "features": [
+        "openssl"
+      ]
+    },
+    "nlohmann-json",
+    "zlib",
+    "openssl",
+    "curl"
+  ]
+}

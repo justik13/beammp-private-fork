@@ -1,0 +1,68 @@
+/*
+ Copyright (C) 2024 BeamMP Ltd., BeamMP team and contributors.
+ Licensed under AGPL-3.0 (or later), see <https://www.gnu.org/licenses/>.
+ SPDX-License-Identifier: AGPL-3.0-or-later
+*/
+
+
+#include "Http.h"
+#include "Logger.h"
+#include "Network/network.hpp"
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+
+namespace fs = std::filesystem;
+std::string PublicKey;
+std::string PrivateKey;
+extern bool LoginAuth;
+extern std::string Username;
+extern std::string UserRole;
+extern int UserID;
+
+void UpdateKey(const char*) {
+    PrivateKey.clear();
+}
+
+std::string Login(const std::string& fields) {
+    if (fields == "LO") {
+        Username = "";
+        UserRole = "";
+        UserID = -1;
+        LoginAuth = false;
+        return "";
+    }
+    std::string nick = ConfiguredNickname.empty() ? "Player" : ConfiguredNickname;
+    nlohmann::json d = nlohmann::json::parse(fields, nullptr, false);
+    if (!d.is_discarded() && d.is_object()) {
+        if (d.contains("Guest") && d["Guest"].is_string() && !d["Guest"].get<std::string>().empty()) {
+            nick = d["Guest"].get<std::string>();
+        } else if (d.contains("username") && d["username"].is_string() && !d["username"].get<std::string>().empty()) {
+            nick = d["username"].get<std::string>();
+        }
+    }
+    Username = nick;
+    UserRole = "USER";
+    UserID = 1;
+    LoginAuth = true;
+    PublicKey.clear();
+    info("Offline login as '" + Username + "'");
+    nlohmann::json resp = {
+        { "success", true },
+        { "username", Username },
+        { "role", UserRole },
+        { "message", "Private fork offline login" }
+    };
+    return resp.dump();
+}
+
+void CheckLocalKey() {
+    if (Username.empty()) {
+        Username = ConfiguredNickname.empty() ? "Player" : ConfiguredNickname;
+    }
+    UserRole = "USER";
+    UserID = 1;
+    LoginAuth = true;
+    PublicKey.clear();
+    info("Offline auth active: nickname='" + Username + "'");
+}

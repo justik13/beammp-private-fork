@@ -1,0 +1,130 @@
+name: Build Private BeamMP Fork
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+env:
+  CMAKE_BUILD_TYPE: Release
+
+jobs:
+  build-server-ubuntu24:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y liblua5.3-0 liblua5.3-dev curl zip unzip tar cmake make git g++ ninja-build pkg-config
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: "${{ runner.workspace }}/vcpkg"
+          vcpkgGitCommitId: "5bf0c55239da398b8c6f450818c9e28d36bf9966"
+          vcpkgJsonGlob: "**/server/vcpkg.json"
+
+      - name: Configure BeamMP-Server
+        working-directory: server
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="${{ runner.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DBeamMP-Server_CHECKOUT_GIT_SUBMODULES=OFF \
+            -DBeamMP-Server_ENABLE_UNIT_TESTING=ON
+
+      - name: Build BeamMP-Server and tests
+        working-directory: server
+        run: |
+          cmake --build build --target BeamMP-Server BeamMP-Server-tests --parallel
+
+      - name: Run unit tests
+        working-directory: server
+        run: ./build/BeamMP-Server-tests
+
+      - name: Strip binary
+        working-directory: server
+        run: strip -s build/BeamMP-Server
+
+      - name: Upload server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeamMP-Server-ubuntu24.04-x86_64
+          path: server/build/BeamMP-Server
+
+  build-launcher-windows:
+    runs-on: windows-latest
+    env:
+      VCPKG_DEFAULT_TRIPLET: x64-windows-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: "${{ runner.workspace }}/vcpkg"
+          vcpkgGitCommitId: "5bf0c55239da398b8c6f450818c9e28d36bf9966"
+          vcpkgJsonGlob: "**/launcher/vcpkg.json"
+
+      - name: Configure BeamMP-Launcher
+        working-directory: launcher
+        run: |
+          cmake -S . -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="${{ runner.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static
+
+      - name: Build BeamMP-Launcher
+        working-directory: launcher
+        run: cmake --build build --config Release --parallel
+
+      - name: Upload launcher artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeamMP-Launcher-win64
+          path: launcher/build/Release/BeamMP-Launcher.exe
+
+  pack-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pack BeamMP.zip
+        run: python3 tools/pack_client.py
+
+      - name: Upload client artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeamMP-client-zip
+          path: |
+            dist/BeamMP.zip
+            tools/gen_manifest.py
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-server-ubuntu24, build-launcher-windows, pack-client]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect release assets
+        run: |
+          mkdir -p release_assets
+          cp artifacts/BeamMP-Server-ubuntu24.04-x86_64/BeamMP-Server release_assets/BeamMP-Server-ubuntu24.04-x86_64
+          cp artifacts/BeamMP-Launcher-win64/BeamMP-Launcher.exe release_assets/BeamMP-Launcher.exe
+          cp artifacts/BeamMP-client-zip/BeamMP.zip release_assets/BeamMP.zip
+          cp artifacts/BeamMP-client-zip/gen_manifest.py release_assets/gen_manifest.py
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_assets/*
