@@ -67,17 +67,12 @@ struct Settings {
         // Keys that correspond to the keys set in TOML
         // Keys have their TOML section name as prefix
 
-        // [Misc]
-        Misc_ImScaredOfUpdates,
-        Misc_UpdateReminderTime,
-
         // [General]
         General_Description,
         General_Tags,
         General_MaxPlayers,
         General_Name,
         General_Map,
-        General_AuthKey,
         General_Private,
         General_IP,
         General_Port,

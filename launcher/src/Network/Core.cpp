@@ -526,7 +526,7 @@ void Parse(std::string Data, SOCKET CSocket) {
         Data.clear();
         break;
     case 'P':
-        Data = Code + std::to_string(ProxyPort);
+        Data = "P0";
         break;
     case 'U':
         if (SubCode == 'l')

@@ -26,7 +26,6 @@ Settings::Settings() {
         { General_MaxPlayers, 8 },
         { General_Name, std::string("BeamMP Server") },
         { General_Map, std::string("/levels/gridmap_v2/info.json") },
-        { General_AuthKey, std::string("") },
         { General_Private, true },
         { General_IP, "::"},
         { General_Port, 30814 },
@@ -36,9 +35,7 @@ Settings::Settings() {
         { General_Debug, false },
         { General_AllowGuests, true },
         { General_InformationPacket, true },
-        { General_Password, std::string("") },
-        { Misc_ImScaredOfUpdates, true },
-        { Misc_UpdateReminderTime, "30s" }
+        { General_Password, std::string("") }
     };
 
     InputAccessMapping = std::unordered_map<ComposedKey, SettingsAccessControl> {
@@ -47,7 +44,6 @@ Settings::Settings() {
         { { "General", "MaxPlayers" }, { General_MaxPlayers, READ_WRITE } },
         { { "General", "Name" }, { General_Name, READ_WRITE } },
         { { "General", "Map" }, { General_Map, READ_WRITE } },
-        { { "General", "AuthKey" }, { General_AuthKey, NO_ACCESS } },
         { { "General", "Private" }, { General_Private, READ_ONLY } },
         { { "General", "IP" }, { General_IP, READ_ONLY } },
         { { "General", "Port" }, { General_Port, READ_ONLY } },
@@ -57,9 +53,7 @@ Settings::Settings() {
         { { "General", "Debug" }, { General_Debug, READ_WRITE } },
         { { "General", "AllowGuests" }, { General_AllowGuests, READ_WRITE } },
         { { "General", "InformationPacket" }, { General_InformationPacket, READ_WRITE } },
-        { { "General", "Password" }, { General_Password, NO_ACCESS } },
-        { { "Misc", "ImScaredOfUpdates" }, { Misc_ImScaredOfUpdates, READ_WRITE } },
-        { { "Misc", "UpdateReminderTime" }, { Misc_UpdateReminderTime, READ_WRITE } }
+        { { "General", "Password" }, { General_Password, NO_ACCESS } }
     };
 }
 

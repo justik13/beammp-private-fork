@@ -39,7 +39,6 @@ set(PRJ_HEADERS
     include/SignalHandling.h
     include/TConfig.h
     include/TConsole.h
-    include/THeartbeatThread.h
     include/TIoPollThread.h
     include/TLuaEngine.h
     include/TLuaPlugin.h
@@ -68,7 +67,6 @@ set(PRJ_SOURCES
     src/SignalHandling.cpp
     src/TConfig.cpp
     src/TConsole.cpp
-    src/THeartbeatThread.cpp
     src/TIoPollThread.cpp
     src/TLuaEngine.cpp
     src/TLuaPlugin.cpp
@@ -89,10 +87,10 @@ set(PRJ_SOURCES
 
 find_package(Lua REQUIRED)
 
-set(SERVER_RELEASE_TAG "v1.0.0" CACHE STRING "Embedded server release tag")
+set(SERVER_RELEASE_TAG "v1.0.2" CACHE STRING "Embedded server release tag")
 string(REGEX REPLACE "^\"|\"$" "" SERVER_RELEASE_TAG "${SERVER_RELEASE_TAG}")
 if (SERVER_RELEASE_TAG STREQUAL "")
-    set(SERVER_RELEASE_TAG "v1.0.0")
+    set(SERVER_RELEASE_TAG "v1.0.2")
 endif()
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseTag.h.in"

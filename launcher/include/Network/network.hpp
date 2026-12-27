@@ -30,14 +30,12 @@ extern bool Dev;
 extern int ping;
 
 [[noreturn]] void CoreNetwork();
-extern int ProxyPort;
 extern std::atomic<int> ClientID;
 extern int LastPort;
 extern bool ModLoaded;
 extern bool Terminate;
 extern std::atomic<uint64_t> UDPSock;
 extern uint64_t TCPSock;
-extern std::string Branch;
 extern std::filesystem::path CachingDirectory;
 extern bool deleteDuplicateMods;
 extern bool TCPTerminate;

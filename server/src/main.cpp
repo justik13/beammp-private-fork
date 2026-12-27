@@ -25,7 +25,6 @@
 #include "Settings.h"
 #include "SignalHandling.h"
 #include "TConfig.h"
-#include "THeartbeatThread.h"
 #include "TLuaEngine.h"
 #include "TNetwork.h"
 #include "TPPSMonitor.h"
@@ -186,7 +185,6 @@ int BeamMPServerMain(MainArguments Arguments) {
     TResourceManager ResourceManager;
     ResourceManager.RefreshFiles();
     TPPSMonitor PPSMonitor(Server);
-    THeartbeatThread Heartbeat(ResourceManager, Server);
     TNetwork Network(Server, PPSMonitor, ResourceManager);
 
     auto LuaEngine = std::make_shared<TLuaEngine>();

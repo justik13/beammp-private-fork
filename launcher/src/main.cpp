@@ -66,12 +66,6 @@ int main(int argc, const char** argv) try {
         SetUiStatus("Не найдена папка игры BeamNG.drive", true);
     }
 
-    try {
-        HTTP::StartProxy();
-    } catch (const std::exception& e) {
-        error(std::string("Failed to start HTTP proxy: Some in-game functions may not work. Error: ") + e.what());
-    }
-
 #if defined(_WIN32)
     std::thread([]() {
         CoreNetwork();

@@ -14,7 +14,6 @@
 #include <nlohmann/json.hpp>
 namespace fs = std::filesystem;
 
-std::string Branch;
 std::string ConfiguredNickname = "Player";
 std::string ServerPassword = "";
 std::string UpdateRepo = "justik13/beammp-private-fork";
@@ -43,16 +42,6 @@ void ParseConfig(const nlohmann::json& d) {
     }
     if (d.contains("AutoUpdate") && d["AutoUpdate"].is_boolean()) {
         AutoUpdate = d["AutoUpdate"].get<bool>();
-    }
-    // Default -1
-    // Release 1
-    // EA 2
-    // Dev 3
-    // Custom 3
-    if (d.contains("Build") && d["Build"].is_string()) {
-        Branch = d["Build"].get<std::string>();
-        for (char& c : Branch)
-            c = char(tolower(c));
     }
     if (d.contains("CachingDirectory") && d["CachingDirectory"].is_string()) {
         CachingDirectory = std::filesystem::path(Utils::ToWString(d["CachingDirectory"].get<std::string>()));
@@ -121,7 +110,6 @@ bool ConfigSave() {
         { "ServerPassword", ServerPassword },
         { "AutoUpdate", AutoUpdate },
         { "UpdateRepo", UpdateRepo },
-        { "Build", Branch.empty() ? "Default" : Branch },
         { "CachingDirectory", resUtf8.empty() ? "./Resources" : resUtf8 },
         { "LastIP", LastConnectIP },
         { "LastPort", LastConnectPort },

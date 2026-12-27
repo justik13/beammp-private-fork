@@ -278,40 +278,6 @@ local function deliverBinaryToVE(serverVehicleID, item, tpFlag)
 	end
 end
 
-local function applyPos(data, serverVehicleID)
-	local vehicle = MPVehicleGE.getVehicleByServerID(serverVehicleID)
-	if not vehicle then log('E', 'applyPos', 'Could not find vehicle by ID '..serverVehicleID) return end
-
-	local veh = getObjectByID(vehicle.gameVehicleID)
-	if veh then
-		if veh.mpVehicleType == nil then
-			veh:queueLuaCommand("MPVehicleVE.setVehicleType('R')")
-			veh.mpVehicleType = 'R'
-		end
-		be:sendToMailbox("vehPosPckt" .. serverVehicleID, data)
-	end
-
-	vehicle.posPackets = (vehicle.posPackets or 0) + 1
-	local owner = vehicle:getOwner()
-	if owner and not owner.hasUpdatedPing or not veh then
-		local decoded = jsonDecode(data)
-		if decoded and decoded.pos and decoded.rot then
-			local deltaDt = math.max((decoded.tim or 0) - (vehicle.lastDt or 0), 0.001)
-			vehicle.lastDt = decoded.tim
-			vehicle.position:set(decoded.pos[1], decoded.pos[2], decoded.pos[3])
-			vehicle.rotation:set(decoded.rot[1], decoded.rot[2], decoded.rot[3], decoded.rot[4])
-			if owner and not owner.hasUpdatedPing then
-				local ping = math.floor((decoded.ping or 0) * 1000)
-				UI.setPlayerPing(owner.name, ping)
-				owner.ping = ping
-				owner.fps = vehicle.posPackets / deltaDt
-				owner.hasUpdatedPing = true
-			end
-		end
-		vehicle.posPackets = 0
-	end
-end
-
 local function getOrCreateBuf(serverVehicleID)
 	local st = jbuf[serverVehicleID]
 	if not st then
@@ -486,21 +452,11 @@ local function handleBinaryPos(rawData)
 end
 
 local function handle(rawData)
-	local first = string.sub(rawData, 1, 1)
-	if first == 'b' then
+	if string.sub(rawData, 1, 1) == 'b' then
 		handleBinaryPos(rawData)
 		return
 	end
-
-	local code, serverVehicleID, data = string.match(rawData, "^(%a)%:(%d+%-%d+)%:({.*})")
-	local veh = MPVehicleGE.getVehicles()[serverVehicleID]
-	if not veh or veh.isLocal then return end
-
-	if code == 'p' then
-		applyPos(data, serverVehicleID)
-	else
-		log('W', 'handle', "Received unknown packet '"..tostring(code).."'! ".. rawData)
-	end
+	log('W', 'handle', "Ignored unsupported non-binary position packet")
 end
 
 local function setPing(ping)
@@ -679,7 +635,6 @@ local function onSettingsChanged()
 	syncBinaryModeToVE()
 end
 
-M.applyPos                    = applyPos
 M.tick                        = tick
 M.handle                      = handle
 M.handleTimeSync              = handleTimeSync

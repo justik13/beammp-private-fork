@@ -18,7 +18,7 @@
 #include "ReleaseTag.h"
 #endif
 #ifndef LAUNCHER_RELEASE_TAG
-#define LAUNCHER_RELEASE_TAG "v1.0.1"
+#define LAUNCHER_RELEASE_TAG "v1.0.2"
 #endif
 #if defined(_WIN32)
 #elif defined(__linux__)
@@ -41,7 +41,6 @@
 #include <thread>
 
 extern int TraceBack;
-int ProxyPort = 0;
 
 namespace fs = std::filesystem;
 
@@ -307,38 +306,10 @@ static void CheckPrivateUpdates() {
         return;
     }
     std::string LatestTag = Release["tag_name"].get<std::string>();
-    const fs::path CurExe = GetCurExePath();
-    const fs::path BaseDir = GetLauncherDir(CurExe);
-    const fs::path VerFile = BaseDir / "version.txt";
     const std::string EmbeddedTag = LAUNCHER_RELEASE_TAG;
 
-    std::string LocalTag;
-    if (fs::exists(VerFile)) {
-        std::ifstream vf(VerFile);
-        std::getline(vf, LocalTag);
-        while (!LocalTag.empty() && (LocalTag.back() == '\r' || LocalTag.back() == '\n' || LocalTag.back() == ' ')) {
-            LocalTag.pop_back();
-        }
-    }
     if (IsSameOrNewerTag(EmbeddedTag, LatestTag)) {
         info("AutoUpdate: up to date (embedded: " + EmbeddedTag + ", latest: " + LatestTag + ")");
-        if (LocalTag != EmbeddedTag) {
-            std::ofstream vf(VerFile, std::ios::trunc);
-            if (vf.is_open()) {
-                vf << EmbeddedTag;
-            }
-        }
-        {
-            std::lock_guard lock(gUpdateMutex);
-            gCachedZipUrl.clear();
-            gCachedExeUrl.clear();
-            gCachedLatestTag.clear();
-        }
-        SetUpdateSnapshot(UpdateState::UpToDate, LatestTag);
-        return;
-    }
-    if (IsSameOrNewerTag(LocalTag, LatestTag)) {
-        info("AutoUpdate: up to date (" + LatestTag + ")");
         {
             std::lock_guard lock(gUpdateMutex);
             gCachedZipUrl.clear();
@@ -427,7 +398,6 @@ static void RunPrivateUpdateDownload() {
 
     const fs::path CurExe = GetCurExePath();
     const fs::path BaseDir = GetLauncherDir(CurExe);
-    const fs::path VerFile = BaseDir / "version.txt";
 
     const std::string DownloadingStatus = "Скачивание обновления " + LatestTag + "...";
     bool prevStatusIsErr = false;
@@ -565,16 +535,12 @@ static void RunPrivateUpdateDownload() {
     }
 #endif
 
-    if (anyAssetMatched && allOk) {
-        std::ofstream vf(VerFile, std::ios::trunc);
-        if (vf.is_open()) {
-            vf << LatestTag;
-        }
-    } else if (!allOk) {
-        warn("AutoUpdate: incomplete update, keeping previous version.txt");
+    if (!allOk) {
+        warn("AutoUpdate: incomplete update");
         failUpdate(firstErr.empty() ? ("Не удалось обновить до " + LatestTag + ".") : firstErr);
         return;
-    } else {
+    }
+    if (!anyAssetMatched) {
         warn("AutoUpdate: no matching release assets found for " + LatestTag);
         failUpdate("В релизе " + LatestTag + " не найдены файлы обновления.");
         return;
@@ -613,35 +579,6 @@ void StartPrivateUpdateDownload() {
     }).detach();
 }
 
-#ifdef _WIN32
-void LinuxPatch() {
-    HKEY hKey = nullptr;
-    LONG result = RegOpenKeyEx(HKEY_CURRENT_USER, R"(Software\Wine)", 0, KEY_READ, &hKey);
-    if (result != ERROR_SUCCESS || getenv("USER") == nullptr)
-        return;
-    RegCloseKey(hKey);
-    info("Wine/Proton Detected! If you are on windows delete HKEY_CURRENT_USER\\Software\\Wine in regedit");
-    info("Applying patches...");
-
-    result = RegCreateKey(HKEY_CURRENT_USER, R"(Software\Valve\Steam\Apps\284160)", &hKey);
-
-    if (result != ERROR_SUCCESS) {
-        fatal(R"(failed to create HKEY_CURRENT_USER\Software\Valve\Steam\Apps\284160)");
-        return;
-    }
-
-    result = RegSetValueEx(hKey, "Name", 0, REG_SZ, (BYTE*)"BeamNG.drive", 12);
-
-    if (result != ERROR_SUCCESS) {
-        fatal(R"(failed to create the value "Name" under HKEY_CURRENT_USER\Software\Valve\Steam\Apps\284160)");
-        return;
-    }
-    RegCloseKey(hKey);
-
-    info("Patched!");
-}
-#endif
-
 #if defined(_WIN32)
 
 void InitLauncher() {
@@ -652,7 +589,6 @@ void InitLauncher() {
         _setmode(_fileno(stdout), _O_U8TEXT);
     }
     debug("Launcher Version : " + GetVer() + GetPatch());
-    LinuxPatch();
     CheckLocalKey();
     std::thread([]() {
         CheckPrivateUpdates();

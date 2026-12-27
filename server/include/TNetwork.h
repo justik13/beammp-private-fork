@@ -132,7 +132,6 @@ private:
     static const uint8_t* SendSplit(TClient& c, boost::asio::ip::tcp::socket& Socket, const uint8_t* DataPtr, size_t Size);
 };
 
-std::string HashPassword(const std::string& str);
 std::string BytesToLowerHex(std::span<const uint8_t> bytes);
 bool IsLowerHex64(std::string_view s);
 std::string ComputeChallengeResponseHex(std::string_view nonceHex, std::string_view password);

@@ -23,7 +23,6 @@
 #include "LuaAPI.h"
 #include "ReleaseTag.h"
 #include "TConnectionLimiter.h"
-#include "THeartbeatThread.h"
 #include "TLuaEngine.h"
 #include "TScopedTimer.h"
 #include "nlohmann/json.hpp"
@@ -562,24 +561,10 @@ void TNetwork::Identify(TConnection&& RawConnection, TConnectionLimiter::TGuard&
     try {
         if (Code == 'C') {
             Client = Authentication(std::move(RawConnection));
-        } else if (Code == 'D') {
-            beammp_errorf("Old download packet detected - the client is wildly out of date, this will be ignored");
-            return;
         } else if (Code == 'P') {
             const char pong = 'P';
             boost::asio::write(RawConnection.Socket, boost::asio::buffer(&pong, 1), ec);
             return;
-        } else if (Code == 'I') {
-            const std::string Data = Application::Settings.getAsBool(Settings::Key::General_InformationPacket) ? THeartbeatThread::lastCall : "";
-
-            const auto Size = static_cast<int32_t>(Data.size());
-            std::vector<uint8_t> ToSend;
-            ToSend.resize(Data.size() + sizeof(Size));
-            std::memcpy(ToSend.data(), &Size, sizeof(Size));
-            std::memcpy(ToSend.data() + sizeof(Size), Data.data(), Data.size());
-
-            boost::system::error_code writeEc;
-            boost::asio::write(RawConnection.Socket, boost::asio::buffer(ToSend), writeEc);
         } else {
             beammp_errorf("Invalid code got in Identify: '{}'", Code);
         }
@@ -599,15 +584,6 @@ void TNetwork::Identify(TConnection&& RawConnection, TConnectionLimiter::TGuard&
             }
         }
     }
-}
-
-std::string HashPassword(const std::string& str) {
-    std::stringstream ret;
-    unsigned char* hash = SHA256(reinterpret_cast<const unsigned char*>(str.c_str()), str.length(), nullptr);
-    for (int i = 0; i < 32; i++) {
-        ret << std::hex << static_cast<int>(hash[i]);
-    }
-    return ret.str();
 }
 
 std::shared_ptr<TClient> TNetwork::Authentication(TConnection&& RawConnection) {

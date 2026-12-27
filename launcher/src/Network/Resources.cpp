@@ -346,15 +346,13 @@ std::vector<char> SingleNormalDownload(SOCKET MSock, uint64_t Size, const std::s
 }
 
 struct ModInfo {
-    static std::optional<std::pair<bool, std::vector<ModInfo>>> ParseModInfosFromPacket(const std::string& packet) {
-        bool success = false;
+    static std::optional<std::vector<ModInfo>> ParseModInfosFromPacket(const std::string& packet) {
         std::vector<ModInfo> modInfos;
         try {
             auto json = nlohmann::json::parse(packet);
-            if (json.empty()) {
-                return std::make_pair(true, modInfos);
+            if (!json.is_array()) {
+                return std::nullopt;
             }
-
             for (const auto& entry : json) {
                 ModInfo modInfo {
                     .FileName = entry["file_name"],
@@ -369,18 +367,17 @@ struct ModInfo {
 
                 if (auto fsFile = std::filesystem::path(modInfo.FileName);
                     !fsFile.has_filename() || fsFile.filename().string() != modInfo.FileName ||
-                    !fsFile.filename().has_extension() || fsFile.filename().extension() != ".zip"){
+                    !fsFile.filename().has_extension() || fsFile.filename().extension() != ".zip") {
                     return std::nullopt;
                 }
 
                 modInfos.push_back(modInfo);
-                success = true;
             }
+            return modInfos;
         } catch (const std::exception& e) {
-            debug(std::string("Failed to receive mod list: ") + e.what());
-            debug("Failed to receive new mod list format! This server may be outdated, but everything should still work as expected.");
+            debug(std::string("Failed to parse mod list JSON: ") + e.what());
+            return std::nullopt;
         }
-        return std::make_pair(success, modInfos);
     }
     std::string FileName;
     size_t FileSize;
@@ -669,13 +666,6 @@ void SyncResources(SOCKET Sock) {
         Terminate = true;
         return;
     }
-    auto [success, modInfo] = ParsedInfo.value();
-    if (!success) {
-        error("Unsupported legacy mod list format");
-        UUl("Несовместимый формат списка модов: требуется сервер fork-1.");
-        Terminate = true;
-        return;
-    }
 
-    NewSyncResources(Sock, Ret, modInfo);
+    NewSyncResources(Sock, Ret, ParsedInfo.value());
 }
