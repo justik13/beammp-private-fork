@@ -36,6 +36,8 @@
   - **Спецификация протокола:** полная документация сетевых форматов (`fork-1`, `'Zb'`, `'t'`, `'u'`, `'J'`, `mods.json`, `SendFile`) — см. [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - **`v1.1.1` — чистое завершение работы сервера (Windows / POSIX):**
   - Исправлен краш при завершении `BeamMP-Server` по команде `exit` и сигналам Ctrl+C (`0xC0000005` / `0xC0000008` на Windows из-за гонки отсоединённых TCP/UDP-потоков и самоблокировки `Commandline`): добавлен кроссплатформенный `RequestGracefulShutdown()` / `ProcessPendingSignals()` (вызов остановки из основного цикла), корректное закрытие `mTCPAcceptor` и `mUDPSock` (под `mUDPSendMutex`), `join()` для `mTCPThread`/`mUDPThread` (с защитой от self-join) и ожидание активных `Identify`-потоков.
+- **`v1.1.2` — остановка `BufferedBackend` при открытом piped `stdin`:**
+  - Исправлено зависание `BeamMP-Server` при завершении, когда `stdin` остаётся открытым (без EOF): состояние читающего потока вынесено в `shared_ptr`, добавлен lock-free `request_stop()`, неблокирующее ожидание ввода (`poll()` на POSIX, `PeekNamedPipe` на Windows) и безопасное завершение/отсоединение потока в деструкторе (`CancelSynchronousIo` на Windows); убран дубль лога остановки.
 
 ## Структура репозитория
 
