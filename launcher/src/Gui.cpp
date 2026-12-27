@@ -279,7 +279,7 @@ int RunLauncherGui() {
 
     WNDCLASSEXW wc {
         sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L,
-        GetModuleHandleW(nullptr), nullptr, LoadCursorW(nullptr, IDC_ARROW),
+        GetModuleHandleW(nullptr), nullptr, LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)),
         nullptr, nullptr, L"BeamMPPrivateLauncher", nullptr
     };
     ::RegisterClassExW(&wc);
