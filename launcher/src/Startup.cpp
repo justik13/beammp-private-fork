@@ -5,11 +5,17 @@
 */
 
 #include "zip_file.h"
+#include <array>
 #include <charconv>
 #include <cstring>
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
+
+#ifndef LAUNCHER_RELEASE_TAG
+#define LAUNCHER_RELEASE_TAG "v0.3.0"
+#endif
 #if defined(_WIN32)
 #elif defined(__linux__)
 #include <unistd.h>
@@ -184,6 +190,78 @@ void URelaunch() {
 }
 #endif
 
+static fs::path GetCurExePath() {
+    if (options.executable_name.empty()) {
+        return GetBP() / GetEN();
+    }
+    return fs::absolute(Utils::ToWString(options.executable_name));
+}
+
+static fs::path GetLauncherDir(const fs::path& curExe) {
+    fs::path parent = curExe.parent_path();
+    return parent.empty() ? GetBP() : parent;
+}
+
+static void CleanupStaleBackup() {
+#if defined(_WIN32)
+    fs::path curExe = GetCurExePath();
+    fs::path backExe = GetLauncherDir(curExe) / "BeamMP-Launcher.back";
+    std::error_code ec;
+    fs::remove(backExe, ec);
+#endif
+}
+
+static bool TryParseReleaseTag(const std::string& tag, std::array<uint32_t, 3>& out) {
+    if (tag.empty()) {
+        return false;
+    }
+    size_t pos = (tag[0] == 'v' || tag[0] == 'V') ? 1 : 0;
+    out = { 0, 0, 0 };
+    for (size_t i = 0; i < 3; ++i) {
+        size_t dot = tag.find('.', pos);
+        if (i < 2 && dot == std::string::npos) {
+            return false;
+        }
+        if (i == 2 && dot != std::string::npos) {
+            return false;
+        }
+        std::string_view part = (dot == std::string::npos)
+            ? std::string_view(tag).substr(pos)
+            : std::string_view(tag).substr(pos, dot - pos);
+        if (part.empty()) {
+            return false;
+        }
+        uint32_t val = 0;
+        auto [ptr, ec] = std::from_chars(part.data(), part.data() + part.size(), val);
+        if (ec != std::errc {} || ptr != part.data() + part.size()) {
+            return false;
+        }
+        out[i] = val;
+        if (dot != std::string::npos) {
+            pos = dot + 1;
+        }
+    }
+    return true;
+}
+
+static bool IsSameOrNewerTag(const std::string& localTag, const std::string& latestTag) {
+    if (localTag.empty() || latestTag.empty()) {
+        return false;
+    }
+    if (localTag == latestTag) {
+        return true;
+    }
+    std::array<uint32_t, 3> localVer {}, latestVer {};
+    if (TryParseReleaseTag(localTag, localVer) && TryParseReleaseTag(latestTag, latestVer)) {
+        return localVer >= latestVer;
+    }
+    return false;
+}
+
+static bool IsUpdateDeferred() {
+    return GameRunning.load() || IsAutoJoinPending() || (CoreGameConnected.load() && !Terminate);
+}
+
 static void CheckPrivateUpdates() {
     if (!AutoUpdate || UpdateRepo.empty() || options.no_update) {
         return;
@@ -200,7 +278,11 @@ static void CheckPrivateUpdates() {
         return;
     }
     std::string LatestTag = Release["tag_name"].get<std::string>();
-    fs::path VerFile = GetBP() / "version.txt";
+    const fs::path CurExe = GetCurExePath();
+    const fs::path BaseDir = GetLauncherDir(CurExe);
+    const fs::path VerFile = BaseDir / "version.txt";
+    const std::string EmbeddedTag = LAUNCHER_RELEASE_TAG;
+
     std::string LocalTag;
     if (fs::exists(VerFile)) {
         std::ifstream vf(VerFile);
@@ -209,14 +291,44 @@ static void CheckPrivateUpdates() {
             LocalTag.pop_back();
         }
     }
-    if (LocalTag == LatestTag) {
+    if (IsSameOrNewerTag(EmbeddedTag, LatestTag)) {
+        info("AutoUpdate: up to date (embedded: " + EmbeddedTag + ", latest: " + LatestTag + ")");
+        if (LocalTag != EmbeddedTag) {
+            std::ofstream vf(VerFile, std::ios::trunc);
+            if (vf.is_open()) {
+                vf << EmbeddedTag;
+            }
+        }
+        return;
+    }
+    if (IsSameOrNewerTag(LocalTag, LatestTag)) {
         info("AutoUpdate: up to date (" + LatestTag + ")");
         return;
     }
-    info("AutoUpdate: new release found: " + LatestTag + " (local: " + (LocalTag.empty() ? "none" : LocalTag) + ")");
-    SetUiStatus("Скачивание обновления " + LatestTag + "...");
+    if (IsUpdateDeferred()) {
+        info("AutoUpdate: update " + LatestTag + " deferred until next launch (game/connection active).");
+        return;
+    }
+    info("AutoUpdate: new release found: " + LatestTag + " (embedded: " + EmbeddedTag + ", local: " + (LocalTag.empty() ? "none" : LocalTag) + ")");
+
+    const std::string DownloadingStatus = "Скачивание обновления " + LatestTag + "...";
+    bool prevStatusIsErr = false;
+    std::string prevStatus = GetUiStatus(prevStatusIsErr);
+    SetUiStatus(DownloadingStatus);
+    auto clearDownloadingStatus = [&]() {
+        bool curIsErr = false;
+        if (GetUiStatus(curIsErr) == DownloadingStatus) {
+            if (!prevStatus.empty() && prevStatus != DownloadingStatus && prevStatus.rfind("Скачивание обновления", 0) != 0) {
+                SetUiStatus(prevStatus, prevStatusIsErr);
+            } else {
+                SetUiStatus("Готов");
+            }
+        }
+    };
+
     if (!Release.contains("assets") || !Release["assets"].is_array()) {
         warn("AutoUpdate: release has no assets.");
+        clearDownloadingStatus();
         return;
     }
 
@@ -237,8 +349,13 @@ static void CheckPrivateUpdates() {
                 allOk = false;
                 continue;
             }
-            fs::path TmpZip = GetBP() / "BeamMP.zip.new";
-            fs::path DstZip = GetBP() / "BeamMP.zip";
+            if (IsUpdateDeferred()) {
+                info("AutoUpdate: update " + LatestTag + " deferred until next launch before replacing BeamMP.zip.");
+                clearDownloadingStatus();
+                return;
+            }
+            fs::path TmpZip = BaseDir / "BeamMP.zip.new";
+            fs::path DstZip = BaseDir / "BeamMP.zip";
             bool writeOk = false;
             {
                 std::ofstream out(TmpZip, std::ios::binary | std::ios::trunc);
@@ -257,6 +374,8 @@ static void CheckPrivateUpdates() {
             fs::rename(TmpZip, DstZip, ec);
             if (ec) {
                 warn("AutoUpdate: failed to replace BeamMP.zip: " + ec.message());
+                std::error_code rmEc;
+                fs::remove(TmpZip, rmEc);
                 allOk = false;
             } else {
                 info("AutoUpdate: updated BeamMP.zip (" + std::to_string(ZipBytes.size()) + " bytes)");
@@ -271,9 +390,13 @@ static void CheckPrivateUpdates() {
                 allOk = false;
                 continue;
             }
-            fs::path CurExe = options.executable_name.empty() ? (GetBP() / GetEN()) : fs::absolute(Utils::ToWString(options.executable_name));
-            fs::path NewExe = CurExe.parent_path() / "new_launcher.exe";
-            fs::path BackExe = CurExe.parent_path() / "BeamMP-Launcher.back";
+            if (IsUpdateDeferred()) {
+                info("AutoUpdate: update " + LatestTag + " deferred until next launch before replacing BeamMP-Launcher.exe.");
+                clearDownloadingStatus();
+                return;
+            }
+            fs::path NewExe = BaseDir / "new_launcher.exe";
+            fs::path BackExe = BaseDir / "BeamMP-Launcher.back";
             bool writeOk = false;
             {
                 std::ofstream out(NewExe, std::ios::binary | std::ios::trunc);
@@ -287,6 +410,13 @@ static void CheckPrivateUpdates() {
                 fs::remove(NewExe, rmEc);
                 allOk = false;
                 continue;
+            }
+            if (IsUpdateDeferred()) {
+                std::error_code rmEc;
+                fs::remove(NewExe, rmEc);
+                info("AutoUpdate: update " + LatestTag + " deferred until next launch before swapping launcher.");
+                clearDownloadingStatus();
+                return;
             }
             std::error_code ec;
             fs::remove(BackExe, ec);
@@ -308,6 +438,8 @@ static void CheckPrivateUpdates() {
                 }
             } else {
                 warn("AutoUpdate: could not rename current launcher: " + ec.message());
+                std::error_code rmEc;
+                fs::remove(NewExe, rmEc);
                 allOk = false;
             }
         }
@@ -316,12 +448,24 @@ static void CheckPrivateUpdates() {
 
     if (anyAssetMatched && allOk) {
         std::ofstream vf(VerFile, std::ios::trunc);
-        vf << LatestTag;
+        if (vf.is_open()) {
+            vf << LatestTag;
+        }
     } else if (!allOk) {
         warn("AutoUpdate: incomplete update, keeping previous version.txt");
+    } else {
+        warn("AutoUpdate: no matching release assets found for " + LatestTag);
     }
+
     if (updatedExe) {
+        if (IsUpdateDeferred()) {
+            info("AutoUpdate: update " + LatestTag + " installed; relaunch deferred until next launch (game/connection active).");
+            clearDownloadingStatus();
+            return;
+        }
         URelaunch();
+    } else {
+        clearDownloadingStatus();
     }
 }
 
@@ -357,6 +501,7 @@ void LinuxPatch() {
 #if defined(_WIN32)
 
 void InitLauncher() {
+    CleanupStaleBackup();
     if (GetConsoleWindow() != nullptr) {
         SetConsoleTitleA(("BeamMP Private Fork Launcher v" + std::string(GetVer()) + GetPatch()).c_str());
         SetConsoleOutputCP(CP_UTF8);

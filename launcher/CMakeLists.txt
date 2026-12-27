@@ -19,8 +19,14 @@ find_package(httplib CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(CURL REQUIRED)
 
+set(LAUNCHER_RELEASE_TAG "v0.3.0" CACHE STRING "Embedded launcher release tag")
+if (LAUNCHER_RELEASE_TAG STREQUAL "")
+    set(LAUNCHER_RELEASE_TAG "v0.3.0")
+endif()
+
 add_executable(${PROJECT_NAME} ${source_files})
 set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME "BeamMP-Launcher")
+target_compile_definitions(${PROJECT_NAME} PRIVATE LAUNCHER_RELEASE_TAG="${LAUNCHER_RELEASE_TAG}")
 
 if (WIN32)
     find_package(ZLIB REQUIRED)
