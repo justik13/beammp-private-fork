@@ -20,13 +20,18 @@ find_package(nlohmann_json CONFIG REQUIRED)
 find_package(CURL REQUIRED)
 
 set(LAUNCHER_RELEASE_TAG "v0.3.0" CACHE STRING "Embedded launcher release tag")
+string(REGEX REPLACE "^\"|\"$" "" LAUNCHER_RELEASE_TAG "${LAUNCHER_RELEASE_TAG}")
 if (LAUNCHER_RELEASE_TAG STREQUAL "")
     set(LAUNCHER_RELEASE_TAG "v0.3.0")
 endif()
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseTag.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/ReleaseTag.h"
+    @ONLY
+)
 
 add_executable(${PROJECT_NAME} ${source_files})
 set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME "BeamMP-Launcher")
-target_compile_definitions(${PROJECT_NAME} PRIVATE LAUNCHER_RELEASE_TAG="${LAUNCHER_RELEASE_TAG}")
 
 if (WIN32)
     find_package(ZLIB REQUIRED)
@@ -47,4 +52,4 @@ else(WIN32) #MINGW
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Os -s --static")
     target_link_libraries(${PROJECT_NAME} ssl crypto ws2_32 ssp crypt32 z CURL::libcurl)
 endif(WIN32)
-target_include_directories(${PROJECT_NAME} PRIVATE "include")
+target_include_directories(${PROJECT_NAME} PRIVATE "include" "${CMAKE_CURRENT_BINARY_DIR}/generated")

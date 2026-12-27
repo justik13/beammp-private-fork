@@ -39,6 +39,9 @@
 #include <filesystem>
 #include <string>
 
+#if __has_include("ReleaseTag.h")
+#include "ReleaseTag.h"
+#endif
 #ifndef LAUNCHER_RELEASE_TAG
 #define LAUNCHER_RELEASE_TAG "v0.3.0"
 #endif

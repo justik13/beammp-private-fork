@@ -7,12 +7,16 @@
 #include "zip_file.h"
 #include <array>
 #include <charconv>
+#include <cstdint>
 #include <cstring>
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
 
+#if __has_include("ReleaseTag.h")
+#include "ReleaseTag.h"
+#endif
 #ifndef LAUNCHER_RELEASE_TAG
 #define LAUNCHER_RELEASE_TAG "v0.3.0"
 #endif
