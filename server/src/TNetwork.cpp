@@ -38,6 +38,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <condition_variable>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <openssl/err.h>
 #include <openssl/rand.h>
@@ -1197,35 +1198,34 @@ void TNetwork::SendFileToClient(TClient& c, size_t Size, const std::string& Name
 
 #else
     std::ifstream f(Name.c_str(), std::ios::binary);
-    uint32_t Split = 125 * MB;
-    std::vector<uint8_t> Data;
-    if (Size > Split)
-        Data.resize(Split);
-    else
-        Data.resize(Size);
+    if (!f.is_open()) {
+        beammp_errorf("Failed to open mod '{}' for sending: {}", Name, GetPlatformAgnosticErrorString());
+        DisconnectClient(c, "Failed to open mod during download");
+        return;
+    }
+    if (Size == 0) {
+        return;
+    }
+    constexpr size_t Split = 125 * MB;
+    std::vector<uint8_t> Data(Size > Split ? Split : Size);
     boost::asio::ip::tcp::socket* TCPSock = &c.GetTCPSock();
-    std::streamsize Sent = 0;
+    size_t Sent = 0;
     while (!c.IsDisconnected() && Sent < Size) {
-        size_t Diff = Size - Sent;
-        if (Diff > Split) {
-            f.seekg(Sent, std::ios_base::beg);
-            f.read(reinterpret_cast<char*>(Data.data()), Split);
-            if (!TCPSendRaw(c, *TCPSock, Data.data(), Split)) {
-                if (!c.IsDisconnected())
-                    DisconnectClient(c, "TCPSendRaw failed in mod download (1)");
-                break;
-            }
-            Sent += Split;
-        } else {
-            f.seekg(Sent, std::ios_base::beg);
-            f.read(reinterpret_cast<char*>(Data.data()), Diff);
-            if (!TCPSendRaw(c, *TCPSock, Data.data(), int32_t(Diff))) {
-                if (!c.IsDisconnected())
-                    DisconnectClient(c, "TCPSendRaw failed in mod download (2)");
-                break;
-            }
-            Sent += Diff;
+        const size_t Diff = Size - Sent;
+        const size_t ToRead = Diff > Split ? Split : Diff;
+        f.read(reinterpret_cast<char*>(Data.data()), static_cast<std::streamsize>(ToRead));
+        const std::streamsize BytesRead = f.gcount();
+        if (BytesRead <= 0) {
+            beammp_errorf("Failed to read mod '{}' while sending to client {} (sent {}/{})", Name, c.GetID(), Sent, Size);
+            DisconnectClient(c, "Mod file read failed during download");
+            break;
         }
+        if (!TCPSendRaw(c, *TCPSock, Data.data(), static_cast<size_t>(BytesRead))) {
+            if (!c.IsDisconnected())
+                DisconnectClient(c, "TCPSendRaw failed in mod download");
+            break;
+        }
+        Sent += static_cast<size_t>(BytesRead);
     }
 #endif
 }

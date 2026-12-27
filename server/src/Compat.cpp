@@ -21,7 +21,7 @@
 #include <cstring>
 #include <doctest/doctest.h>
 
-#ifndef WIN32
+#ifndef BEAMMP_WINDOWS
 
 static struct termios old, current;
 
@@ -81,4 +81,4 @@ char _getch(void) {
     return getch_(0);
 }
 
-#endif // !WIN32
+#endif // !BEAMMP_WINDOWS

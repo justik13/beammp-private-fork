@@ -106,7 +106,7 @@ std::string LuaAPI::LuaToString(const sol::object Value, size_t Indent, bool Quo
 }
 
 std::string LuaAPI::MP::GetOSName() {
-#if WIN32
+#ifdef _WIN32
     return "Windows";
 #elif __linux
     return "Linux";

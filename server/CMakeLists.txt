@@ -155,7 +155,7 @@ if(UNIX)
 endif(UNIX)
 
 if (WIN32)
-    add_compile_definitions(_WIN32_WINNT=0x0A00)
+    add_compile_definitions(_WIN32_WINNT=0x0A00 NOMINMAX)
 
     add_compile_options("/bigobj")
 endif(WIN32)

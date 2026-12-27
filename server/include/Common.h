@@ -161,7 +161,7 @@ void RegisterThread(const std::string& str);
     // we would like the full function signature 'void a::foo() const'
     // on windows this is __FUNCSIG__, on GCC it's __PRETTY_FUNCTION__,
     // feel free to add more
-    #if defined(WIN32)
+    #if defined(_WIN32)
         #define _function_name std::string(__FUNCSIG__)
     #elif defined(__unix) || defined(__unix__)
         #define _function_name std::string(__PRETTY_FUNCTION__)
