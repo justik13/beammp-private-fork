@@ -18,6 +18,7 @@ local ffi = require("ffi")
 local socket = require('socket')
 local stringBuffer = require("string.buffer")
 local sendStringBuff = stringBuffer.new()
+local headerBuf = ffi.new("uint32_t[1]")
 local TCPLauncherSocket
 local launcherConnected = false
 local isConnecting = false
@@ -74,10 +75,11 @@ end
 --- Send given packet to the Server, over the Launcher.
 -- @tparam string s The packet to be sent to the Launcher/server.
 -- @usage MPGameNetwork.sendData(`<data>`)
-local function sendData(data) -- TODO currently the socket keeps retrying indefinitely if timed out, this freezes the game if the launcher is frozen, breaking the loop with offset the header and break the connection, we could maybe buffer data and try again next frame?
+local function sendData(data) -- TODO if timed out after retry, breaking the loop can offset the header and break the connection; consider buffering data and retrying next frame
 	-- if not connected return
 	if not TCPLauncherSocket then return end
-	local header = ffi.string(ffi.new("uint32_t[?]", 4, #data), 4)
+	headerBuf[0] = #data
+	local header = ffi.string(headerBuf, 4)
 	sendStringBuff:reset():put(header,data)
 	local packet = sendStringBuff:tostring()
 
@@ -95,6 +97,7 @@ local function sendData(data) -- TODO currently the socket keeps retrying indefi
 
 				bytes, error, index = TCPLauncherSocket:send(packet)
 			end
+			retries = retries - 1
 		end
 	end
 
@@ -454,8 +457,6 @@ local HandleNetwork = {
 }
 
 
-local heartbeatTimer = 0
-
 local recvState = {
 	-- 'ready': ready to receive a new packet, data is contained within `data` if any
 	-- 'partial': `partialData` contains data, we're missing `missing` bytes
@@ -495,15 +496,15 @@ local function onUpdate(dt)
 				-- break it up into code + data
 				local code = string.sub(received, 1, 1)
 				local data = string.sub(received, 2)
-				HandleNetwork[code](data)
+				if HandleNetwork[code] then
+					HandleNetwork[code](data)
+				else
+					log('W', 'MPGameNetwork', 'Unknown packet code: ' .. tostring(code))
+				end
 
 				if MPDebug then MPDebug.packetReceived(#received) end
 			end
 		end
-	end
-	if heartbeatTimer >= 1 and MPCoreNetwork.isMPSession() and launcherConnected then --TODO: something
-		heartbeatTimer = 0
-		M.send('A')
 	end
 	-- retry proxy connection while handshake is still completing
 	if isConnecting and not launcherConnected and TCPLauncherSocket then
