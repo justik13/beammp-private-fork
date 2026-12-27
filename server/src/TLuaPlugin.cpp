@@ -17,6 +17,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "TLuaPlugin.h"
+#include <cctype>
 #include <chrono>
 #include <functional>
 #include <random>
@@ -40,8 +41,12 @@ TLuaPlugin::TLuaPlugin(TLuaEngine& Engine, const TLuaPluginConfig& Config, const
     std::sort(Entries.begin(), Entries.end(), [](const fs::path& first, const fs::path& second) {
         auto firstStr = first.string();
         auto secondStr = second.string();
-        std::transform(firstStr.begin(), firstStr.end(), firstStr.begin(), ::tolower);
-        std::transform(secondStr.begin(), secondStr.end(), secondStr.begin(), ::tolower);
+        std::transform(firstStr.begin(), firstStr.end(), firstStr.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        std::transform(secondStr.begin(), secondStr.end(), secondStr.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
         return firstStr < secondStr;
     });
     std::vector<std::pair<fs::path, std::shared_ptr<TLuaVoidResult>>> ResultsToCheck;

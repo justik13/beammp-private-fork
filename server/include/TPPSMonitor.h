@@ -20,6 +20,7 @@
 
 #include "Common.h"
 #include "TServer.h"
+#include <atomic>
 #include <optional>
 
 class TNetwork;
@@ -31,9 +32,9 @@ public:
 
     void operator()() override;
 
-    void SetInternalPPS(int NewPPS) { mInternalPPS = NewPPS; }
-    void IncrementInternalPPS() { ++mInternalPPS; }
-    [[nodiscard]] int InternalPPS() const { return mInternalPPS; }
+    void SetInternalPPS(int NewPPS) { mInternalPPS.store(NewPPS, std::memory_order_relaxed); }
+    void IncrementInternalPPS() { mInternalPPS.fetch_add(1, std::memory_order_relaxed); }
+    [[nodiscard]] int InternalPPS() const { return mInternalPPS.load(std::memory_order_relaxed); }
     void SetNetwork(TNetwork& Server) { mNetwork = std::ref(Server); }
 
 private:
@@ -41,5 +42,5 @@ private:
 
     TServer& mServer;
     std::optional<std::reference_wrapper<TNetwork>> mNetwork { std::nullopt };
-    int mInternalPPS { 0 };
+    std::atomic<int> mInternalPPS { 0 };
 };

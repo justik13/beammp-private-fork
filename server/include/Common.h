@@ -99,7 +99,7 @@ public:
 
     using SystemStatusMap = std::unordered_map<std::string /* system name */, Status /* status */>;
 
-    static const SystemStatusMap& GetSubsystemStatuses() {
+    static SystemStatusMap GetSubsystemStatuses() {
         std::unique_lock Lock(mSystemStatusMapMutex);
         return mSystemStatusMap;
     }
@@ -264,7 +264,7 @@ std::vector<uint8_t> DeComp(std::span<const uint8_t> input);
 std::string GetPlatformAgnosticErrorString();
 #define S_DSN SU_RAW
 
-class InvalidDataError : std::runtime_error {
+class InvalidDataError : public std::runtime_error {
 public:
     InvalidDataError() : std::runtime_error("Invalid data") {
     }

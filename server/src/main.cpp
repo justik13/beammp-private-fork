@@ -203,8 +203,8 @@ int BeamMPServerMain(MainArguments Arguments) {
     Application::RegisterShutdownHandler([&Server, &Network] {
         beammp_debug("Kicking all players due to shutdown");
         Server.ForEachClient([&Network](std::weak_ptr<TClient> client) -> bool {
-            if (!client.expired()) {
-                Network.ClientKick(*client.lock(), "Server shutdown");
+            if (auto locked = client.lock()) {
+                Network.ClientKick(*locked, "Server shutdown");
             }
             return true;
         });
@@ -216,6 +216,7 @@ int BeamMPServerMain(MainArguments Arguments) {
 
     bool FullyStarted = false;
     while (!Shutdown) {
+        ProcessPendingSignals();
         if (!FullyStarted) {
             FullyStarted = true;
             bool WithErrors = false;

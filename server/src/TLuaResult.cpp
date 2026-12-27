@@ -219,16 +219,16 @@ TDetachedLuaValue TLuaResult::Freeze(const sol::object& o, int depth) {
             // Thanks to lua handling arrays in a weird way, and because they can also be sparse, this weird code is needed.
             if (k.get_type() == sol::type::number) {
                 const double NumericKey = k.as<double>();
-                const size_t CandidateIndex = static_cast<size_t>(NumericKey);
-                // unsure if we need to do this, or if we can do the same int check we do in other places, but this works well
-                const bool IsPositiveInteger = std::isfinite(NumericKey)
-                    && NumericKey >= 1.0
-                    && std::fabs(NumericKey - static_cast<double>(CandidateIndex)) <= std::numeric_limits<double>::epsilon();
-                if (IsPositiveInteger) {
-                    const auto Index = CandidateIndex;
-                    MaxNumericIndex = std::max(MaxNumericIndex, Index);
-                    NumericEntries.emplace_back(Index, Freeze(v, depth + 1));
-                    continue;
+                if (std::isfinite(NumericKey) && NumericKey >= 1.0 && NumericKey <= 1000000.0) {
+                    const size_t CandidateIndex = static_cast<size_t>(NumericKey);
+                    // unsure if we need to do this, or if we can do the same int check we do in other places, but this works well
+                    const bool IsPositiveInteger = std::fabs(NumericKey - static_cast<double>(CandidateIndex)) <= std::numeric_limits<double>::epsilon();
+                    if (IsPositiveInteger) {
+                        const auto Index = CandidateIndex;
+                        MaxNumericIndex = std::max(MaxNumericIndex, Index);
+                        NumericEntries.emplace_back(Index, Freeze(v, depth + 1));
+                        continue;
+                    }
                 }
             }
             HasNonStringOrNumericKey = true;

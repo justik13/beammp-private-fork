@@ -203,6 +203,9 @@ std::pair<bool, std::string> LuaAPI::MP::SetVehicleMeta(int PID, int VID, const 
     if (Generation < 0 || Generation > 255) {
         return { false, "Generation must be 0..255" };
     }
+    if (OwnerId != -1 && (OwnerId < 0 || OwnerId > 0xFFFE)) {
+        return { false, "OwnerId must be -1 or 0..65534" };
+    }
     auto MaybeClient = GetClient(LuaAPI::MP::Engine->Server(), PID);
     if (MaybeClient) {
         if (auto c = MaybeClient.value().lock()) {
@@ -310,8 +313,9 @@ std::pair<bool, std::string> LuaAPI::MP::SendNotification(int ID, const std::str
                     beammp_errorf("Failed to send notification to player (id {}) - did the player disconnect?", ID);
                     Result.first = false;
                     Result.second = "Failed to send packet";
+                } else {
+                    Result.first = true;
                 }
-                Result.first = true;
             } else {
                 beammp_lua_error("SendNotification invalid argument [1] invalid ID");
                 Result.first = false;
@@ -357,8 +361,9 @@ std::pair<bool, std::string> LuaAPI::MP::ConfirmationDialog(int ID, const std::s
                     beammp_errorf("Failed to send confirmation dialog to player (id {}) - did the player disconnect?", ID);
                     Result.first = false;
                     Result.second = "Failed to send packet";
+                } else {
+                    Result.first = true;
                 }
-                Result.first = true;
             } else {
                 beammp_lua_error("ConfirmationDialog invalid argument [1] invalid ID");
                 Result.first = false;
@@ -903,8 +908,13 @@ std::string LuaAPI::MP::JsonDiffApply(const std::string& data, const std::string
     }
     auto a_json = nlohmann::json::parse(data);
     auto b_json = nlohmann::json::parse(patch);
-    a_json.patch(b_json);
-    return a_json.dump();
+    try {
+        a_json = a_json.patch(b_json);
+        return a_json.dump();
+    } catch (const std::exception& e) {
+        beammp_lua_errorf("JsonDiffApply failed: {}", e.what());
+        return "";
+    }
 }
 
 std::string LuaAPI::MP::JsonPrettify(const std::string& json) {

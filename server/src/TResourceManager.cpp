@@ -23,11 +23,78 @@
 #include <cctype>
 #include <filesystem>
 #include <fmt/core.h>
+#include <fstream>
 #include <ios>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
 
 namespace fs = std::filesystem;
+
+static bool HasZipExtension(const fs::path& p) {
+    std::string ext = p.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return ext == ".zip";
+}
+
+static size_t SaturatingAdd(size_t a, size_t b) {
+    if (b > std::numeric_limits<size_t>::max() - a) {
+        return std::numeric_limits<size_t>::max();
+    }
+    return a + b;
+}
+
+static bool IsSafeModFileName(const std::string& fileName) {
+    if (fileName.empty()) {
+        return false;
+    }
+    for (char ch : fileName) {
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        if (ch == '/' || ch == '\\' || uch < 0x20 || uch == 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool WriteJsonFileAtomic(const fs::path& targetPath, const nlohmann::json& data) {
+    fs::path tmpPath = targetPath;
+    tmpPath += ".tmp";
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            beammp_errorf("Failed to open temp file '{}' for atomic write", tmpPath.string());
+            return false;
+        }
+        out << data.dump(4);
+        out.flush();
+        if (!out.good()) {
+            beammp_errorf("Failed to write temp file '{}'", tmpPath.string());
+            out.close();
+            std::error_code rmEc;
+            fs::remove(tmpPath, rmEc);
+            return false;
+        }
+        out.close();
+        if (out.fail()) {
+            beammp_errorf("Failed to close temp file '{}'", tmpPath.string());
+            std::error_code rmEc;
+            fs::remove(tmpPath, rmEc);
+            return false;
+        }
+    }
+    std::error_code renameEc;
+    fs::rename(tmpPath, targetPath, renameEc);
+    if (renameEc) {
+        beammp_errorf("Failed to atomically replace '{}' with '{}': {}", targetPath.string(), tmpPath.string(), renameEc.message());
+        std::error_code rmEc;
+        fs::remove(tmpPath, rmEc);
+        return false;
+    }
+    return true;
+}
 
 static bool IsValidSha256Hex(const std::string& s) {
     if (s.size() != 64) {
@@ -38,23 +105,98 @@ static bool IsValidSha256Hex(const std::string& s) {
     });
 }
 
+static bool TryGetNonNegativeFileSize(const nlohmann::json& entry, uint64_t& outSize) {
+    if (!entry.contains("filesize")) {
+        return false;
+    }
+    const auto& val = entry["filesize"];
+    if (val.is_number_unsigned()) {
+        outSize = val.get<uint64_t>();
+        return true;
+    }
+    if (val.is_number_integer()) {
+        const int64_t signedVal = val.get<int64_t>();
+        if (signedVal >= 0) {
+            outSize = static_cast<uint64_t>(signedVal);
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool IsValidExternalManifestEntry(const std::string& fileName, const nlohmann::json& entry) {
     if (!entry.is_object()) {
         return false;
     }
-    if (!entry.value("external", false) && !entry.value("protected", false)) {
+    if (entry.contains("external") && !entry["external"].is_boolean()) {
+        return false;
+    }
+    if (entry.contains("protected") && !entry["protected"].is_boolean()) {
+        return false;
+    }
+    const bool isExternal = entry.contains("external") && entry["external"].get<bool>();
+    const bool isProtected = entry.contains("protected") && entry["protected"].get<bool>();
+    if (!isExternal && !isProtected) {
+        return false;
+    }
+    if (entry.contains("lastwrite") && !entry["lastwrite"].is_number()) {
+        return false;
+    }
+    if (!IsSafeModFileName(fileName)) {
         return false;
     }
     const fs::path p(fileName);
-    if (fileName.empty() || !p.has_filename() || p.filename().string() != fileName || p.extension() != ".zip") {
+    if (!p.has_filename() || p.filename().string() != fileName || !HasZipExtension(p)) {
         return false;
     }
     if (!entry.contains("hash") || !entry["hash"].is_string() || !IsValidSha256Hex(entry["hash"].get<std::string>())) {
         return false;
     }
-    if (!entry.contains("filesize") || !entry["filesize"].is_number_unsigned() || entry["filesize"].get<size_t>() == 0) {
+    uint64_t fileSize = 0;
+    if (!TryGetNonNegativeFileSize(entry, fileSize) || fileSize == 0) {
         return false;
     }
+    return true;
+}
+
+static bool IsValidCachedDbEntry(const nlohmann::json& dbEntry, int64_t rawLastWrite, uint64_t entryFileSize, std::string& outHash, bool& outProtected) {
+    if (!dbEntry.is_object()) {
+        return false;
+    }
+    if (!dbEntry.contains("lastwrite") || !dbEntry.contains("hash") || !dbEntry.contains("protected")) {
+        return false;
+    }
+    if (dbEntry.contains("external") && !dbEntry["external"].is_boolean()) {
+        return false;
+    }
+    if (!dbEntry["hash"].is_string() || !dbEntry["protected"].is_boolean()) {
+        return false;
+    }
+    const std::string hash = dbEntry["hash"].get<std::string>();
+    if (!IsValidSha256Hex(hash)) {
+        return false;
+    }
+
+    uint64_t cachedFileSize = 0;
+    if (!TryGetNonNegativeFileSize(dbEntry, cachedFileSize) || cachedFileSize != entryFileSize) {
+        return false;
+    }
+
+    const auto& lw = dbEntry["lastwrite"];
+    bool lastWriteMatches = false;
+    if (lw.is_number_unsigned()) {
+        lastWriteMatches = (rawLastWrite >= 0 && lw.get<uint64_t>() == static_cast<uint64_t>(rawLastWrite));
+    } else if (lw.is_number_integer()) {
+        lastWriteMatches = (lw.get<int64_t>() == rawLastWrite);
+    } else {
+        return false;
+    }
+    if (!lastWriteMatches) {
+        return false;
+    }
+
+    outHash = hash;
+    outProtected = dbEntry["protected"].get<bool>();
     return true;
 }
 
@@ -68,7 +210,10 @@ TEST_CASE("TResourceManager external manifest validation") {
         { "lastwrite", 0 }
     };
     CHECK(IsValidExternalManifestEntry("map.zip", validEntry));
+    CHECK(IsValidExternalManifestEntry("MAP.ZIP", validEntry));
     CHECK_FALSE(IsValidExternalManifestEntry("../map.zip", validEntry));
+    CHECK_FALSE(IsValidExternalManifestEntry("a\\map.zip", validEntry));
+    CHECK_FALSE(IsValidExternalManifestEntry("bad\nname.zip", validEntry));
     CHECK_FALSE(IsValidExternalManifestEntry("map.txt", validEntry));
     auto badHash = validEntry;
     badHash["hash"] = "abc";
@@ -80,6 +225,9 @@ TEST_CASE("TResourceManager external manifest validation") {
     notExternal["external"] = false;
     notExternal["protected"] = false;
     CHECK_FALSE(IsValidExternalManifestEntry("map.zip", notExternal));
+    auto badType = validEntry;
+    badType["protected"] = "yes";
+    CHECK_FALSE(IsValidExternalManifestEntry("map.zip", badType));
 }
 
 TResourceManager::TResourceManager() {
@@ -88,21 +236,23 @@ TResourceManager::TResourceManager() {
     if (!fs::exists(Path))
         fs::create_directories(Path);
     for (const auto& entry : fs::directory_iterator(Path)) {
-        std::string File(entry.path().string());
-        if (auto pos = File.find(".zip"); pos != std::string::npos) {
-            if (File.length() - pos == 4) {
-                std::replace(File.begin(), File.end(), '\\', '/');
-                mFileList += File + ';';
-                if (auto i = File.find_last_of('/'); i != std::string::npos) {
-                    ++i;
-                    File = File.substr(i, pos - i);
-                }
-                mTrimmedList += "/" + fs::path(File).filename().string() + ';';
-                mFileSizes += std::to_string(size_t(fs::file_size(entry.path()))) + ';';
-                mMaxModSize += size_t(fs::file_size(entry.path()));
-                mModsLoaded++;
-            }
+        std::error_code ec;
+        if (!entry.is_regular_file(ec) || ec || !HasZipExtension(entry.path())) {
+            continue;
         }
+        std::string File = entry.path().string();
+        std::string Stem = entry.path().stem().string();
+        const auto rawSize = fs::file_size(entry.path(), ec);
+        if (ec) {
+            continue;
+        }
+        const size_t fileSize = static_cast<size_t>(rawSize);
+        std::replace(File.begin(), File.end(), '\\', '/');
+        mFileList += File + ';';
+        mTrimmedList += "/" + Stem + ';';
+        mFileSizes += std::to_string(fileSize) + ';';
+        mMaxModSize = SaturatingAdd(mMaxModSize, fileSize);
+        mModsLoaded++;
     }
 
     if (mModsLoaded) {
@@ -113,70 +263,85 @@ TResourceManager::TResourceManager() {
 }
 
 void TResourceManager::RefreshFiles() {
-    mMods.clear();
-    std::unique_lock Lock(mModsMutex);
-
     std::string Path = Application::Settings.getAsString(Settings::Key::General_ResourceFolder) + "/Client";
+    if (!fs::exists(Path)) {
+        fs::create_directories(Path);
+    }
 
+    nlohmann::json newMods = nlohmann::json::array();
     nlohmann::json modsDB = nlohmann::json::object();
 
-    if (std::filesystem::exists(Path + "/mods.json")) {
+    const fs::path modsDBPath = fs::path(Path) / "mods.json";
+    if (fs::exists(modsDBPath)) {
         try {
-            std::ifstream stream(Path + "/mods.json");
-
-            stream >> modsDB;
-
-            stream.close();
+            std::ifstream stream(modsDBPath);
+            if (stream.is_open()) {
+                nlohmann::json parsed = nlohmann::json::parse(stream, nullptr, false);
+                if (parsed.is_object()) {
+                    modsDB = std::move(parsed);
+                } else {
+                    beammp_error("Failed to load mods.json: root value is not a JSON object");
+                }
+            }
         } catch (const std::exception& e) {
             beammp_errorf("Failed to load mods.json: {}", e.what());
         }
     }
-    if (!modsDB.is_object()) {
-        modsDB = nlohmann::json::object();
-    }
 
     for (const auto& entry : fs::directory_iterator(Path)) {
-        std::string File(entry.path().string());
+        const std::string File = entry.path().string();
+        const std::string FileName = entry.path().filename().string();
 
-        if (entry.path().filename().string() == "mods.json") {
+        if (FileName == "mods.json" || FileName == "mods.json.tmp") {
             continue;
         }
 
-        if (entry.path().extension() != ".zip" || std::filesystem::is_directory(entry.path())) {
+        std::error_code ec;
+        const bool isDir = entry.is_directory(ec);
+        if (ec || isDir || !HasZipExtension(entry.path())) {
             beammp_warnf("'{}' is not a ZIP file and will be ignored", File);
             continue;
         }
 
-        if (modsDB.contains(entry.path().filename().string())) {
-            auto& dbEntry = modsDB[entry.path().filename().string()];
-            if (entry.last_write_time().time_since_epoch().count() > dbEntry["lastwrite"] || std::filesystem::file_size(File) != dbEntry["filesize"].get<size_t>()) {
-                beammp_infof("File '{}' has been modified, rehashing", File);
-            } else {
+        const auto entryFileSize = fs::file_size(entry.path(), ec);
+        if (ec) {
+            beammp_errorf("Failed to get size of '{}': {}", File, ec.message());
+            continue;
+        }
+        const auto lastWriteTime = entry.last_write_time(ec);
+        if (ec) {
+            beammp_errorf("Failed to get modification time of '{}': {}", File, ec.message());
+            continue;
+        }
+        const int64_t rawLastWrite = static_cast<int64_t>(lastWriteTime.time_since_epoch().count());
+
+        if (modsDB.contains(FileName)) {
+            auto& dbEntry = modsDB[FileName];
+            std::string cachedHash;
+            bool cachedProtected = false;
+            if (IsValidCachedDbEntry(dbEntry, rawLastWrite, static_cast<uint64_t>(entryFileSize), cachedHash, cachedProtected)) {
                 dbEntry["exists"] = true;
 
-                mMods.push_back(nlohmann::json {
-                    { "file_name", std::filesystem::path(File).filename() },
-                    { "file_size", std::filesystem::file_size(File) },
+                newMods.push_back(nlohmann::json {
+                    { "file_name", FileName },
+                    { "file_size", static_cast<uint64_t>(entryFileSize) },
                     { "hash_algorithm", "sha256" },
-                    { "hash", dbEntry["hash"] },
-                    { "protected", dbEntry["protected"] } });
+                    { "hash", cachedHash },
+                    { "protected", cachedProtected } });
 
                 beammp_debugf("Mod '{}' loaded from cache", File);
-
                 continue;
             }
+            beammp_infof("File '{}' has been modified or has invalid cache entry, rehashing", File);
         }
 
         try {
-            EVP_MD_CTX* mdctx;
-            const EVP_MD* md;
-            uint8_t sha256_value[EVP_MAX_MD_SIZE];
-            md = EVP_sha256();
+            const EVP_MD* md = EVP_sha256();
             if (md == nullptr) {
                 throw std::runtime_error("EVP_sha256() failed");
             }
 
-            mdctx = EVP_MD_CTX_new();
+            EVP_MD_CTX* mdctx = EVP_MD_CTX_new();
             if (mdctx == nullptr) {
                 throw std::runtime_error("EVP_MD_CTX_new() failed");
             }
@@ -186,24 +351,39 @@ void TResourceManager::RefreshFiles() {
             }
 
             std::ifstream stream(File, std::ios::binary);
+            if (!stream.is_open()) {
+                EVP_MD_CTX_free(mdctx);
+                throw std::runtime_error("failed to open file for hashing");
+            }
 
-            const size_t FileSize = std::filesystem::file_size(File);
+            const size_t FileSize = static_cast<size_t>(entryFileSize);
             size_t Read = 0;
             constexpr size_t HASH_READ_CHUNK_SIZE = 1024 * 1024;
             std::vector<char> Data(std::min<size_t>(FileSize, HASH_READ_CHUNK_SIZE));
             while (Read < FileSize) {
                 const size_t toRead = std::min<size_t>(FileSize - Read, Data.size());
                 stream.read(Data.data(), static_cast<std::streamsize>(toRead));
-                const size_t RealDataSize = static_cast<size_t>(stream.gcount());
-                if (RealDataSize == 0) {
+                if (stream.bad()) {
+                    EVP_MD_CTX_free(mdctx);
+                    throw std::runtime_error("stream read error while hashing");
+                }
+                const std::streamsize got = stream.gcount();
+                if (got <= 0) {
                     break;
                 }
+                const size_t RealDataSize = static_cast<size_t>(got);
                 if (!EVP_DigestUpdate(mdctx, Data.data(), RealDataSize)) {
                     EVP_MD_CTX_free(mdctx);
                     throw std::runtime_error("EVP_DigestUpdate() failed");
                 }
                 Read += RealDataSize;
             }
+            if (stream.bad() || Read != FileSize) {
+                EVP_MD_CTX_free(mdctx);
+                throw std::runtime_error("incomplete read while hashing");
+            }
+
+            uint8_t sha256_value[EVP_MAX_MD_SIZE];
             unsigned int sha256_len = 0;
             if (!EVP_DigestFinal_ex(mdctx, sha256_value, &sha256_len)) {
                 EVP_MD_CTX_free(mdctx);
@@ -218,17 +398,17 @@ void TResourceManager::RefreshFiles() {
                 result += fmt::format("{:02x}", sha256_value[i]);
             }
             beammp_debugf("sha256('{}'): {}", File, result);
-            mMods.push_back(nlohmann::json {
-                { "file_name", std::filesystem::path(File).filename() },
-                { "file_size", std::filesystem::file_size(File) },
+            newMods.push_back(nlohmann::json {
+                { "file_name", FileName },
+                { "file_size", static_cast<uint64_t>(entryFileSize) },
                 { "hash_algorithm", "sha256" },
                 { "hash", result },
                 { "protected", false } });
 
-            modsDB[std::filesystem::path(File).filename().string()] = {
-                { "lastwrite", entry.last_write_time().time_since_epoch().count() },
+            modsDB[FileName] = {
+                { "lastwrite", rawLastWrite },
                 { "hash", result },
-                { "filesize", std::filesystem::file_size(File) },
+                { "filesize", static_cast<uint64_t>(entryFileSize) },
                 { "protected", false },
                 { "exists", true }
             };
@@ -240,6 +420,10 @@ void TResourceManager::RefreshFiles() {
 
     size_t externalCount = 0;
     for (auto it = modsDB.begin(); it != modsDB.end();) {
+        if (!it.value().is_object()) {
+            it = modsDB.erase(it);
+            continue;
+        }
         if (!it.value().contains("exists")) {
             const std::string fileName = it.key();
             if (IsValidExternalManifestEntry(fileName, it.value())) {
@@ -247,11 +431,12 @@ void TResourceManager::RefreshFiles() {
                 std::transform(hash.begin(), hash.end(), hash.begin(), [](unsigned char c) {
                     return static_cast<char>(std::tolower(c));
                 });
-                const size_t fileSize = it.value()["filesize"].get<size_t>();
+                uint64_t fileSize = 0;
+                (void)TryGetNonNegativeFileSize(it.value(), fileSize);
                 it.value()["protected"] = true;
                 it.value()["external"] = true;
                 it.value()["hash"] = hash;
-                mMods.push_back(nlohmann::json {
+                newMods.push_back(nlohmann::json {
                     { "file_name", fileName },
                     { "file_size", fileSize },
                     { "hash_algorithm", "sha256" },
@@ -268,7 +453,7 @@ void TResourceManager::RefreshFiles() {
         }
     }
 
-    std::sort(mMods.begin(), mMods.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
+    std::sort(newMods.begin(), newMods.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
         std::string nameA = a["file_name"].get<std::string>();
         std::string nameB = b["file_name"].get<std::string>();
         std::transform(nameA.begin(), nameA.end(), nameA.begin(), [](unsigned char c) {
@@ -283,26 +468,31 @@ void TResourceManager::RefreshFiles() {
         return a["file_name"].get<std::string>() < b["file_name"].get<std::string>();
     });
 
-    mModsLoaded = 0;
-    mMaxModSize = 0;
-    mTrimmedList.clear();
-    for (const auto& mod : mMods) {
+    int newModsLoaded = 0;
+    size_t newMaxModSize = 0;
+    std::string newTrimmedList;
+    for (const auto& mod : newMods) {
         const std::string fileName = mod["file_name"].get<std::string>();
         const size_t fileSize = mod["file_size"].get<size_t>();
         const std::string stem = fs::path(fileName).stem().string();
-        mTrimmedList += "/" + stem + ";";
-        mMaxModSize += fileSize;
-        ++mModsLoaded;
+        newTrimmedList += "/" + stem + ";";
+        newMaxModSize = SaturatingAdd(newMaxModSize, fileSize);
+        ++newModsLoaded;
     }
-    beammp_infof("Loaded {} mods ({} external manifest)", mModsLoaded, externalCount);
+
+    {
+        std::lock_guard<std::mutex> Lock(mModsMutex);
+        mMods.swap(newMods);
+        mModsLoaded = newModsLoaded;
+        mMaxModSize = newMaxModSize;
+        mTrimmedList = std::move(newTrimmedList);
+    }
+
+    beammp_infof("Loaded {} mods ({} external manifest)", newModsLoaded, externalCount);
 
     try {
-        std::ofstream stream(Path + "/mods.json");
-
-        stream << modsDB.dump(4);
-
-        stream.close();
-    } catch (std::exception& e) {
+        (void)WriteJsonFileAtomic(modsDBPath, modsDB);
+    } catch (const std::exception& e) {
         beammp_error("Failed to update mod DB: " + std::string(e.what()));
     }
 }
@@ -311,34 +501,84 @@ void TResourceManager::SetProtected(const std::string& ModName, bool Protected) 
     std::unique_lock Lock(mModsMutex);
 
     for (auto& mod : mMods) {
-        if (mod["file_name"].get<std::string>() == ModName) {
+        if (mod.is_object() && mod.contains("file_name") && mod["file_name"].is_string()
+            && mod["file_name"].get<std::string>() == ModName) {
             mod["protected"] = Protected;
             break;
         }
     }
 
-    auto modsDBPath = Application::Settings.getAsString(Settings::Key::General_ResourceFolder) + "/Client/mods.json";
+    const fs::path modsDBPath = fs::path(Application::Settings.getAsString(Settings::Key::General_ResourceFolder)) / "Client" / "mods.json";
 
-    if (std::filesystem::exists(modsDBPath)) {
+    if (fs::exists(modsDBPath)) {
         try {
-            nlohmann::json modsDB;
+            std::ifstream in(modsDBPath);
+            if (!in.is_open()) {
+                beammp_errorf("Failed to open mods.json for reading: {}", modsDBPath.string());
+                return;
+            }
+            nlohmann::json modsDB = nlohmann::json::parse(in, nullptr, false);
+            in.close();
+            if (!modsDB.is_object()) {
+                beammp_error("Failed to update mods.json: root value is not a JSON object");
+                return;
+            }
 
-            std::fstream stream(modsDBPath);
-
-            stream >> modsDB;
-
-            if (modsDB.contains(ModName)) {
+            if (modsDB.contains(ModName) && modsDB[ModName].is_object()) {
                 modsDB[ModName]["protected"] = Protected;
             }
 
-            stream.clear();
-            stream.seekp(0, std::ios::beg);
-
-            stream << modsDB.dump(4);
-
-            stream.close();
+            (void)WriteJsonFileAtomic(modsDBPath, modsDB);
         } catch (const std::exception& e) {
             beammp_errorf("Failed to update mods.json: {}", e.what());
         }
     }
+}
+
+TEST_CASE("TResourceManager::SetProtected atomic JSON round-trip") {
+    const std::string oldFolder = Application::Settings.getAsString(Settings::Key::General_ResourceFolder);
+    const fs::path tempRoot = fs::temp_directory_path() / "beammp_resmgr_test";
+    const fs::path clientDir = tempRoot / "Client";
+    std::error_code ec;
+    fs::remove_all(tempRoot, ec);
+    fs::create_directories(clientDir, ec);
+    REQUIRE(!ec);
+
+    const std::string validHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const fs::path modsJsonPath = clientDir / "mods.json";
+    const nlohmann::json initialDb = {
+        { "example.zip", {
+            { "lastwrite", 12345 },
+            { "filesize", 4096ULL },
+            { "hash", validHash },
+            { "protected", true },
+            { "external", true }
+        } }
+    };
+    REQUIRE(WriteJsonFileAtomic(modsJsonPath, initialDb));
+
+    Application::Settings.set(Settings::Key::General_ResourceFolder, tempRoot.string());
+    TResourceManager rm;
+    rm.RefreshFiles();
+    REQUIRE(rm.GetMods().size() == 1);
+    CHECK(rm.GetMods()[0]["protected"].get<bool>() == true);
+
+    rm.SetProtected("example.zip", false);
+    CHECK(rm.GetMods()[0]["protected"].get<bool>() == false);
+
+    {
+        std::ifstream in(modsJsonPath);
+        REQUIRE(in.is_open());
+        const nlohmann::json roundTripped = nlohmann::json::parse(in, nullptr, false);
+        REQUIRE(roundTripped.is_object());
+        REQUIRE(roundTripped.contains("example.zip"));
+        CHECK(roundTripped["example.zip"]["protected"].get<bool>() == false);
+        CHECK(roundTripped["example.zip"]["hash"].get<std::string>() == validHash);
+    }
+    fs::path tmpPath = modsJsonPath;
+    tmpPath += ".tmp";
+    CHECK_FALSE(fs::exists(tmpPath));
+
+    Application::Settings.set(Settings::Key::General_ResourceFolder, oldFolder);
+    fs::remove_all(tempRoot, ec);
 }

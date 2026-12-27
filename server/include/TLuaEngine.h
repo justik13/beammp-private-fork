@@ -116,6 +116,7 @@ public:
         return mLuaStates.size();
     }
     std::vector<std::string> GetLuaStateNames() {
+        std::unique_lock Lock(mLuaStatesMutex);
         std::vector<std::string> names {};
         for (auto const& [stateId, _] : mLuaStates) {
             names.push_back(stateId);
@@ -127,11 +128,13 @@ public:
         return mTimedEvents.size();
     }
     size_t GetRegisteredEventHandlerCount() {
-        std::unique_lock Lock(mLuaEventsMutex);
         size_t LuaEventsCount = 0;
-        for (const auto& State : mLuaEvents) {
-            for (const auto& Events : State.second) {
-                LuaEventsCount += Events.second.size();
+        {
+            std::unique_lock Lock(mLuaEventsMutex);
+            for (const auto& State : mLuaEvents) {
+                for (const auto& Events : State.second) {
+                    LuaEventsCount += Events.second.size();
+                }
             }
         }
         return LuaEventsCount - GetLuaStateCount();
@@ -155,34 +158,56 @@ public:
      */
     template <typename... ArgsT>
     [[nodiscard]] std::vector<std::shared_ptr<TLuaResult>> TriggerEvent(const std::string& EventName, TLuaStateId IgnoreId, ArgsT&&... Args) {
-        std::unique_lock Lock(mLuaEventsMutex);
         beammp_event(EventName);
-        if (mLuaEvents.find(EventName) == mLuaEvents.end()) { // if no event handler is defined for 'EventName', return immediately
+        std::vector<std::pair<TLuaStateId, std::string>> HandlersToCall;
+        {
+            std::unique_lock Lock(mLuaEventsMutex);
+            auto EventIt = mLuaEvents.find(EventName);
+            if (EventIt == mLuaEvents.end()) { // if no event handler is defined for 'EventName', return immediately
+                return {};
+            }
+            for (const auto& Event : EventIt->second) {
+                if (Event.first == IgnoreId) {
+                    continue;
+                }
+                for (const auto& Function : Event.second) {
+                    HandlersToCall.emplace_back(Event.first, Function);
+                }
+            }
+        }
+
+        if (HandlersToCall.empty()) {
             return {};
         }
 
         std::vector<std::shared_ptr<TLuaResult>> Results;
+        Results.reserve(HandlersToCall.size());
         std::vector<TLuaValue> Arguments { TLuaValue { std::forward<ArgsT>(Args) }... };
 
-        for (const auto& Event : mLuaEvents.at(EventName)) {
-            for (const auto& Function : Event.second) {
-                if (Event.first != IgnoreId) {
-                    Results.push_back(EnqueueFunctionCall(Event.first, Function, Arguments, EventName));
-                }
-            }
+        for (const auto& [StateId, Function] : HandlersToCall) {
+            Results.push_back(EnqueueFunctionCall(StateId, Function, Arguments, EventName));
         }
         return Results; //
     }
     template <typename... ArgsT>
     [[nodiscard]] std::vector<std::shared_ptr<TLuaResult>> TriggerLocalEvent(const TLuaStateId& StateId, const std::string& EventName, ArgsT&&... Args) {
-        std::unique_lock Lock(mLuaEventsMutex);
         beammp_event(EventName + " in '" + StateId + "'");
-        if (mLuaEvents.find(EventName) == mLuaEvents.end()) { // if no event handler is defined for 'EventName', return immediately
-            return {};
+        std::set<std::string> Handlers;
+        {
+            std::unique_lock Lock(mLuaEventsMutex);
+            auto EventIt = mLuaEvents.find(EventName);
+            if (EventIt == mLuaEvents.end()) { // if no event handler is defined for 'EventName', return immediately
+                return {};
+            }
+            auto StateIt = EventIt->second.find(StateId);
+            if (StateIt == EventIt->second.end()) {
+                return {};
+            }
+            Handlers = StateIt->second;
         }
         std::vector<std::shared_ptr<TLuaResult>> Results;
+        Results.reserve(Handlers.size());
         std::vector<TLuaValue> Arguments { TLuaValue { std::forward<ArgsT>(Args) }... };
-        const auto Handlers = GetEventHandlersForState(EventName, StateId);
         for (const auto& Handler : Handlers) {
             Results.push_back(EnqueueFunctionCall(StateId, Handler, Arguments, EventName));
         }

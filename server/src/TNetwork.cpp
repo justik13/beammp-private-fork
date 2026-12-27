@@ -48,6 +48,9 @@
 #include <openssl/rand.h>
 #include <variant>
 #include <zlib.h>
+#ifdef BEAMMP_WINDOWS
+#include <mstcpip.h>
+#endif
 
 typedef boost::asio::detail::socket_option::integer<SOL_SOCKET, SO_RCVTIMEO> rcv_timeout_option;
 
@@ -354,27 +357,43 @@ void TNetwork::UDPServerMain() {
     if (ec) {
         beammp_errorf("Failed to parse IP: {}", ec.message());
         Application::GracefullyShutdown();
+        return;
     }
 
-    boost::asio::ip::udp::endpoint UdpListenEndpoint(address, Application::Settings.getAsInt(Settings::Key::General_Port));
+    boost::asio::ip::udp::endpoint UdpListenEndpoint(address, uint16_t(Application::Settings.getAsInt(Settings::Key::General_Port)));
 
     mUDPSock.open(UdpListenEndpoint.protocol(), ec);
     if (ec) {
         beammp_error("open() failed: " + ec.message());
         std::this_thread::sleep_for(std::chrono::seconds(5));
         Application::GracefullyShutdown();
+        return;
     }
-    // set IP_V6ONLY to false to allow both v4 and v6
-    boost::asio::ip::v6_only option(false);
-    mUDPSock.set_option(option, ec);
-    if (ec) {
-        beammp_warnf("Failed to unset IP_V6ONLY on UDP, only IPv6 will work: {}", ec.message());
+    if (UdpListenEndpoint.address().is_v6()) {
+        // set IP_V6ONLY to false to allow both v4 and v6
+        boost::asio::ip::v6_only option(false);
+        mUDPSock.set_option(option, ec);
+        if (ec) {
+            beammp_warnf("Failed to unset IP_V6ONLY on UDP, only IPv6 will work: {}", ec.message());
+        }
     }
+#ifdef BEAMMP_WINDOWS
+    {
+        DWORD bytesReturned = 0;
+        BOOL newBehavior = FALSE;
+        if (WSAIoctl(mUDPSock.native_handle(), SIO_UDP_CONNRESET,
+                &newBehavior, sizeof(newBehavior),
+                nullptr, 0, &bytesReturned, nullptr, nullptr) == SOCKET_ERROR) {
+            beammp_warnf("Failed to disable SIO_UDP_CONNRESET on UDP socket: {}", WSAGetLastError());
+        }
+    }
+#endif
     mUDPSock.bind(UdpListenEndpoint, ec);
     if (ec) {
         beammp_error("bind() failed: " + ec.message());
         std::this_thread::sleep_for(std::chrono::seconds(5));
         Application::GracefullyShutdown();
+        return;
     }
     Application::SetSubsystemStatus("UDPNetwork", Application::Status::Good);
     beammp_info(("Vehicle data network online on port ") + std::to_string(UdpListenEndpoint.port()) + (" with a Max of ")
@@ -401,7 +420,9 @@ void TNetwork::UDPServerMain() {
             if (!Client) {
                 continue;
             }
-            if (Client->GetUDPAddr() == boost::asio::ip::udp::endpoint { } && !Client->IsUDPConnected() && !Client->GetMagic().empty()) {
+            const auto clientAddr = Client->GetUDPAddr();
+            const auto clientMagic = Client->GetMagic();
+            if (clientAddr == boost::asio::ip::udp::endpoint { } && !Client->IsUDPConnected() && !clientMagic.empty()) {
                 if (Data.size() != 66) {
                     beammp_debugf("Invalid size for UDP value. IP: {} ID: {}", remote_client_ep.address().to_string(), ID);
                     continue;
@@ -409,7 +430,7 @@ void TNetwork::UDPServerMain() {
 
                 const std::vector Magic(Data.begin() + 2, Data.end());
 
-                if (Magic != Client->GetMagic()) {
+                if (Magic != clientMagic) {
                     beammp_debugf("Invalid value for UDP IP: {} ID: {}", remote_client_ep.address().to_string(), ID);
                     continue;
                 }
@@ -420,11 +441,11 @@ void TNetwork::UDPServerMain() {
                 continue;
             }
 
-            if (Client->GetUDPAddr() == remote_client_ep) {
+            if (clientAddr == remote_client_ep) {
                 Data.erase(Data.begin(), Data.begin() + 2);
                 mServer.GlobalParser(Client, std::move(Data), mPPSMonitor, *this, true);
             } else {
-                beammp_debugf("Ignored UDP packet for Client {} due to remote address mismatch. Source: {}, Client: {}", ID, remote_client_ep.address().to_string(), Client->GetUDPAddr().address().to_string());
+                beammp_debugf("Ignored UDP packet for Client {} due to remote address mismatch. Source: {}, Client: {}", ID, remote_client_ep.address().to_string(), clientAddr.address().to_string());
             }
         } catch (const std::exception& e) {
             beammp_warnf("Failed to receive/parse packet via UDP: {}", e.what());
@@ -599,8 +620,15 @@ std::shared_ptr<TClient> TNetwork::Authentication(TConnection&& RawConnection) {
     Client->SetIdentifier("ip", ip);
     beammp_tracef("This thread is ip {} ({})", ip, isV4MappedV6 ? "IPv4 mapped IPv6" : (addr.is_v6() ? "IPv6" : "IPv4"));
 
-    if (Application::GetSubsystemStatuses().at("Main") == Application::Status::Starting) {
+    const auto Statuses = Application::GetSubsystemStatuses();
+    if (auto it = Statuses.find("Main"); it != Statuses.end() && it->second == Application::Status::Starting) {
         ClientKick(*Client, "The server is still starting, please try joining again later.");
+        return nullptr;
+    }
+
+    if (auto retryAfter = mAuthRateLimiter.CheckBlocked(ip)) {
+        beammp_warnf("Auth rate-limited IP {} for {}s", ip, retryAfter->count());
+        ClientKick(*Client, fmt::format("Too many failed authentication attempts. Try again in {}s.", retryAfter->count()));
         return nullptr;
     }
 
@@ -626,12 +654,6 @@ std::shared_ptr<TClient> TNetwork::Authentication(TConnection&& RawConnection) {
         }
     } else {
         ClientKick(*Client, fmt::format("Invalid version header: '{}' ({})", std::string(reinterpret_cast<const char*>(Data.data()), Data.size()), Data.size()));
-        return nullptr;
-    }
-
-    if (auto retryAfter = mAuthRateLimiter.CheckBlocked(ip)) {
-        beammp_warnf("Auth rate-limited IP {} for {}s", ip, retryAfter->count());
-        ClientKick(*Client, fmt::format("Too many failed authentication attempts. Try again in {}s.", retryAfter->count()));
         return nullptr;
     }
 
@@ -736,22 +758,6 @@ std::shared_ptr<TClient> TNetwork::Authentication(TConnection&& RawConnection) {
     Client->SetIdentifier("nick", Nickname);
 
     beammp_debug("Name -> " + Client->GetName() + ", Guest -> " + std::to_string(Client->IsGuest()) + ", Roles -> " + Client->GetRoles());
-    mServer.ForEachClient([&](const std::weak_ptr<TClient>& ClientPtr) -> bool {
-        std::shared_ptr<TClient> Cl;
-        {
-            ReadLock Lock(mServer.GetClientMutex());
-            if (auto Locked = ClientPtr.lock()) {
-                Cl = std::move(Locked);
-            } else
-                return true;
-        }
-        if (Cl->GetName() == Client->GetName() && Cl->IsGuest() == Client->IsGuest()) {
-            DisconnectClient(Cl, "Stale Client (not a real player)");
-            return false;
-        }
-
-        return true;
-    });
 
     auto Futures = LuaAPI::MP::Engine->TriggerEvent("onPlayerAuth", "", Client->GetName(), Client->GetRoles(), Client->IsGuest(), Client->GetIdentifiers());
     TLuaEngine::WaitForAll(Futures);
@@ -813,6 +819,22 @@ std::shared_ptr<TClient> TNetwork::Authentication(TConnection&& RawConnection) {
             ClientKick(*Client, "Server shutting down");
             return nullptr;
         }
+        mServer.ForEachClient([&](const std::weak_ptr<TClient>& ClientPtr) -> bool {
+            std::shared_ptr<TClient> Cl;
+            {
+                ReadLock Lock(mServer.GetClientMutex());
+                if (auto Locked = ClientPtr.lock()) {
+                    Cl = std::move(Locked);
+                } else
+                    return true;
+            }
+            if (Cl->GetName() == Client->GetName() && Cl->IsGuest() == Client->IsGuest()) {
+                DisconnectClient(Cl, "Stale Client (not a real player)");
+                return false;
+            }
+
+            return true;
+        });
         Client->SetAuthenticated(true);
         beammp_info("Identification success");
         mServer.InsertClient(Client);
@@ -853,9 +875,17 @@ bool TNetwork::TCPSend(TClient& c, const std::vector<uint8_t>& Data, bool IsSync
     std::vector<uint8_t> ToSend;
     ToSend.resize(Data.size() + sizeof(Size));
     std::memcpy(ToSend.data(), &Size, sizeof(Size));
-    std::memcpy(ToSend.data() + sizeof(Size), Data.data(), Data.size());
+    if (!Data.empty()) {
+        std::memcpy(ToSend.data() + sizeof(Size), Data.data(), Data.size());
+    }
     boost::system::error_code ec;
-    boost::asio::write(Sock, boost::asio::buffer(ToSend), ec);
+    {
+        std::lock_guard<std::mutex> SendLock(c.TCPSendMutex());
+        if (c.IsDisconnected()) {
+            return false;
+        }
+        boost::asio::write(Sock, boost::asio::buffer(ToSend), ec);
+    }
     if (ec) {
         beammp_debugf("write(): {}", ec.message());
         DisconnectClient(c, "write() failed");
@@ -886,7 +916,7 @@ std::vector<uint8_t> TNetwork::TCPRcv(TClient& c, bool WithTimeout) {
         beammp_debugf("TCPRcv: Reading header failed: {}", ec.message());
         return { };
     }
-    Header = *reinterpret_cast<int32_t*>(HeaderData.data());
+    std::memcpy(&Header, HeaderData.data(), sizeof(Header));
 
     if (Header < 0) {
         ClientKick(c, "Invalid packet - header negative");
@@ -927,6 +957,11 @@ std::vector<uint8_t> TNetwork::TCPRcv(TClient& c, bool WithTimeout) {
 
     constexpr std::string_view ABG = "ABG:";
     if (Data.size() >= ABG.size() && std::equal(Data.begin(), Data.begin() + ABG.size(), ABG.begin(), ABG.end())) {
+        if (isUnauthenticated) {
+            ClientKick(c, "Compressed packets are not allowed before authentication");
+            beammp_warn("Rejected pre-auth compressed packet from unauthenticated client");
+            return { };
+        }
         Data.erase(Data.begin(), Data.begin() + ABG.size());
         try {
             return DeComp(Data);
@@ -1129,6 +1164,7 @@ static boost::system::error_code ReadSocketWithTimeout(
         explicit TTimeoutState(const boost::asio::any_io_executor& Executor)
             : Timer(Executor) { }
 
+        std::mutex TimerMutex;
         asio::steady_timer Timer;
         std::promise<std::pair<error_code, std::size_t>> Promise;
         std::atomic_bool Completed { false };
@@ -1142,23 +1178,31 @@ static boost::system::error_code ReadSocketWithTimeout(
         asio::buffer(Buffer, Length),
         [State](error_code ec, std::size_t n) {
             if (!State->Completed.exchange(true)) {
-                State->Timer.cancel();
+                {
+                    std::lock_guard<std::mutex> TimerLock(State->TimerMutex);
+                    State->Timer.cancel();
+                }
                 State->Promise.set_value({ ec, n });
             }
         });
 
-    State->Timer.expires_after(Timeout);
-    State->Timer.async_wait(
-        [State, &Socket](error_code ec) {
-            if (ec == asio::error::operation_aborted)
-                return;
+    {
+        std::lock_guard<std::mutex> TimerLock(State->TimerMutex);
+        if (!State->Completed.load(std::memory_order_acquire)) {
+            State->Timer.expires_after(Timeout);
+            State->Timer.async_wait(
+                [State, &Socket](error_code ec) {
+                    if (ec == asio::error::operation_aborted)
+                        return;
 
-            if (!State->Completed.exchange(true)) {
-                error_code IgnoredEc;
-                Socket.cancel(IgnoredEc);
-                State->Promise.set_value({ asio::error::timed_out, 0 });
-            }
-        });
+                    if (!State->Completed.exchange(true)) {
+                        error_code IgnoredEc;
+                        Socket.cancel(IgnoredEc);
+                        State->Promise.set_value({ asio::error::timed_out, 0 });
+                    }
+                });
+        }
+    }
 
     auto [ec, NRead] = Future.get();
     return ec;
@@ -1294,7 +1338,11 @@ int TNetwork::OpenID(const std::shared_ptr<TClient>& Client) {
             }
             return true;
         });
-    } while (!found);
+    } while (!found && ID < 255);
+    if (ID >= 255) {
+        beammp_warn("Cannot assign client ID: maximum of 255 concurrent client IDs reached");
+        return -1;
+    }
     if (Client) {
         Client->SetID(ID);
         RegisterClientId(ID, Client);
@@ -1308,22 +1356,26 @@ void TNetwork::OnConnect(const std::weak_ptr<TClient>& c) {
         return;
     }
     beammp_info("Client connected");
-    (void)OpenID(LockedClient);
+    std::vector<unsigned char> buf(64);
+    int ret = RAND_bytes(buf.data(), static_cast<int>(buf.size()));
+    if (ret != 1) {
+        unsigned long error = ERR_get_error();
+        beammp_errorf("RAND_bytes failed with error code {}", error);
+        DisconnectClient(*LockedClient, "Internal authentication error (RAND_bytes failed)");
+        return;
+    }
+    // Set UDP handshake magic before registering client ID for defense-in-depth.
+    LockedClient->SetMagic(buf);
+
+    if (OpenID(LockedClient) < 0) {
+        ClientKick(*LockedClient, "Server full (maximum concurrent client IDs reached)");
+        return;
+    }
     beammp_info("Assigned ID " + std::to_string(LockedClient->GetID()) + " to " + LockedClient->GetName());
     LuaAPI::MP::Engine->ReportErrors(LuaAPI::MP::Engine->TriggerEvent("onPlayerConnecting", "", LockedClient->GetID()));
     SyncResources(*LockedClient);
     if (LockedClient->IsDisconnected())
         return;
-    std::vector<unsigned char> buf(64);
-    int ret = RAND_bytes(buf.data(), buf.size());
-    if (ret != 1) {
-        unsigned long error = ERR_get_error();
-        beammp_errorf("RAND_bytes failed with error code {}", error);
-        beammp_assert(ret != 1);
-        return;
-    }
-
-    LockedClient->SetMagic(buf);
     buf.insert(buf.begin(), 'U');
     (void)Respond(*LockedClient, buf, true);
     (void)Respond(*LockedClient, StringToVector("M" + Application::Settings.getAsString(Settings::Key::General_Map)), true); // Send the Map on connect
@@ -1376,26 +1428,65 @@ void TNetwork::Parse(TClient& c, const std::vector<uint8_t>& Packet) {
 }
 
 void TNetwork::SendFile(TClient& c, const std::string& UnsafeName) {
-    if (!fs::path(UnsafeName).has_filename()) {
+    bool validName = !UnsafeName.empty();
+    if (validName) {
+        for (char ch : UnsafeName) {
+            const unsigned char uch = static_cast<unsigned char>(ch);
+            if (ch == '/' || ch == '\\' || uch < 0x20 || uch == 0x7F) {
+                validName = false;
+                break;
+            }
+        }
+    }
+    const fs::path unsafePath(UnsafeName);
+    if (!validName || !unsafePath.has_filename() || unsafePath.filename().string() != UnsafeName) {
         if (!TCPSend(c, StringToVector("CO"))) {
             // TODO: handle
         }
-        beammp_warn("File " + UnsafeName + " is not a file!");
+        beammp_warn("File " + UnsafeName + " is not a valid filename!");
         return;
     }
-    auto FileName = fs::path(UnsafeName).filename().string();
 
-    for (auto mod : mResourceManager.GetMods()) {
-        if (mod["file_name"].get<std::string>() == FileName && mod["protected"] == true) {
-            beammp_warn("Client tried to access protected file " + UnsafeName);
-            DisconnectClient(c, "Mod is protected thus cannot be downloaded");
-            return;
+    const std::string FileName = unsafePath.filename().string();
+    std::string matchedName;
+    bool foundInMods = false;
+    bool isProtected = false;
+    for (const auto& mod : mResourceManager.GetMods()) {
+        if (!mod.is_object() || !mod.contains("file_name") || !mod["file_name"].is_string()) {
+            continue;
+        }
+        const std::string modName = mod["file_name"].get<std::string>();
+#if defined(BEAMMP_WINDOWS)
+        const bool match = (LowerString(modName) == LowerString(FileName));
+#else
+        const bool match = (modName == FileName);
+#endif
+        if (match) {
+            foundInMods = true;
+            matchedName = modName;
+            isProtected = mod.contains("protected") && mod["protected"].is_boolean() && mod["protected"].get<bool>();
+            break;
         }
     }
 
-    FileName = Application::Settings.getAsString(Settings::Key::General_ResourceFolder) + "/Client/" + FileName;
+    if (!foundInMods) {
+        if (!TCPSend(c, StringToVector("CO"))) {
+            // TODO: handle
+        }
+        beammp_warn("Client requested unlisted file " + UnsafeName);
+        return;
+    }
 
-    if (!std::filesystem::exists(FileName)) {
+    if (isProtected) {
+        beammp_warn("Client tried to access protected file " + UnsafeName);
+        DisconnectClient(c, "Mod is protected thus cannot be downloaded");
+        return;
+    }
+
+    const fs::path clientDir = fs::path(Application::Settings.getAsString(Settings::Key::General_ResourceFolder)) / "Client";
+    const fs::path fullPath = clientDir / matchedName;
+    std::error_code ec;
+    if (!fs::is_regular_file(fullPath, ec) || ec) {
         if (!TCPSend(c, StringToVector("CO"))) {
             // TODO: handle
         }
@@ -1403,69 +1494,119 @@ void TNetwork::SendFile(TClient& c, const std::string& UnsafeName) {
         return;
     }
 
-    if (!TCPSend(c, StringToVector("AG"))) {
-        // TODO: handle
+    const fs::path canonicalClientDir = fs::weakly_canonical(clientDir, ec);
+    if (ec) {
+        if (!TCPSend(c, StringToVector("CO"))) {
+            // TODO: handle
+        }
+        beammp_warnf("Failed to resolve client resource directory: {}", ec.message());
+        return;
+    }
+    const fs::path canonicalFullPath = fs::weakly_canonical(fullPath, ec);
+    if (ec) {
+        if (!TCPSend(c, StringToVector("CO"))) {
+            // TODO: handle
+        }
+        beammp_warn("File " + UnsafeName + " could not be canonicalized!");
+        return;
     }
 
-    size_t Size = size_t(std::filesystem::file_size(FileName));
+    auto dirIt = canonicalClientDir.begin();
+    auto fileIt = canonicalFullPath.begin();
+    bool isInside = true;
+    for (; dirIt != canonicalClientDir.end(); ++dirIt, ++fileIt) {
+        if (fileIt == canonicalFullPath.end() || *fileIt != *dirIt) {
+            isInside = false;
+            break;
+        }
+    }
+    if (!isInside || fileIt == canonicalFullPath.end() || canonicalFullPath == canonicalClientDir) {
+        if (!TCPSend(c, StringToVector("CO"))) {
+            // TODO: handle
+        }
+        beammp_warn("Blocked file download outside Client directory: " + UnsafeName);
+        return;
+    }
 
-    SendFileToClient(c, Size, FileName);
+    const auto fileSizeRaw = fs::file_size(canonicalFullPath, ec);
+    if (ec) {
+        if (!TCPSend(c, StringToVector("CO"))) {
+            // TODO: handle
+        }
+        beammp_warn("File " + UnsafeName + " size could not be read!");
+        return;
+    }
+
+    if (!TCPSend(c, StringToVector("AG"))) {
+        return;
+    }
+
+    SendFileToClient(c, static_cast<size_t>(fileSizeRaw), canonicalFullPath.string());
 }
 
 #if defined(BEAMMP_LINUX)
 #include <cerrno>
 #include <cstring>
-#include <signal.h>
+#include <fcntl.h>
 #include <sys/sendfile.h>
 #include <unistd.h>
 #endif
 void TNetwork::SendFileToClient(TClient& c, size_t Size, const std::string& Name) {
     TScopedTimer timer(fmt::format("Download of '{}' for client {}", Name, c.GetID()));
 #if defined(BEAMMP_LINUX)
-    signal(SIGPIPE, SIG_IGN);
     // on linux, we can use sendfile(2)!
     int fd = ::open(Name.c_str(), O_RDONLY);
     if (fd < 0) {
         beammp_errorf("Failed to open mod '{}' for sending, error: {}", Name, std::strerror(errno));
+        DisconnectClient(c, "Failed to open mod during download");
         return;
     }
-    // native handle, needed in order to make native syscalls with it
-    int socket = c.GetTCPSock().native_handle();
 
     const auto ToSendTotal = Size;
     size_t TotalSent = 0;
-    while (TotalSent < ToSendTotal) {
-        off_t SysOffset = off_t(TotalSent);
-        const ssize_t SentNow = sendfile(socket, fd, &SysOffset, ToSendTotal - TotalSent);
-        if (SentNow > 0) {
-            TotalSent += size_t(SentNow);
-            continue;
-        }
-        if (SentNow == 0) {
-            beammp_errorf("Failed to send mod '{}' to client {}: sendfile returned 0 before all bytes were sent", Name, c.GetID());
+    const char* failReason = nullptr;
+    {
+        std::lock_guard<std::mutex> SendLock(c.TCPSendMutex());
+        if (c.IsDisconnected()) {
             ::close(fd);
-            DisconnectClient(c, "sendfile returned 0 during mod download");
             return;
         }
+        // native handle, needed in order to make native syscalls with it
+        int socket = c.GetTCPSock().native_handle();
+        while (TotalSent < ToSendTotal) {
+            off_t SysOffset = off_t(TotalSent);
+            const ssize_t SentNow = sendfile(socket, fd, &SysOffset, ToSendTotal - TotalSent);
+            if (SentNow > 0) {
+                TotalSent += size_t(SentNow);
+                continue;
+            }
+            if (SentNow == 0) {
+                beammp_errorf("Failed to send mod '{}' to client {}: sendfile returned 0 before all bytes were sent", Name, c.GetID());
+                failReason = "sendfile returned 0 during mod download";
+                break;
+            }
 
-        if (errno == EINTR) {
-            continue;
-        }
-        if (errno == EAGAIN
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN
 #if EWOULDBLOCK != EAGAIN
-            || errno == EWOULDBLOCK
+                || errno == EWOULDBLOCK
 #endif
-        ) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            continue;
-        }
+            ) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
 
-        beammp_errorf("Failed to send mod '{}' to client {}: {}", Name, c.GetID(), std::strerror(errno));
-        ::close(fd);
-        DisconnectClient(c, "sendfile failed during mod download");
-        return;
+            beammp_errorf("Failed to send mod '{}' to client {}: {}", Name, c.GetID(), std::strerror(errno));
+            failReason = "sendfile failed during mod download";
+            break;
+        }
     }
     ::close(fd);
+    if (failReason != nullptr) {
+        DisconnectClient(c, failReason);
+    }
 
 #else
     std::ifstream f(Name.c_str(), std::ios::binary);
@@ -1477,7 +1618,7 @@ void TNetwork::SendFileToClient(TClient& c, size_t Size, const std::string& Name
     if (Size == 0) {
         return;
     }
-    constexpr size_t Split = 125 * MB;
+    constexpr size_t Split = 1024 * 1024;
     std::vector<uint8_t> Data(Size > Split ? Split : Size);
     boost::asio::ip::tcp::socket* TCPSock = &c.GetTCPSock();
     size_t Sent = 0;
@@ -1503,7 +1644,13 @@ void TNetwork::SendFileToClient(TClient& c, size_t Size, const std::string& Name
 
 bool TNetwork::TCPSendRaw(TClient& C, boost::asio::ip::tcp::socket& socket, const uint8_t* Data, size_t Size) {
     boost::system::error_code ec;
-    boost::asio::write(socket, boost::asio::buffer(Data, Size), ec);
+    {
+        std::lock_guard<std::mutex> SendLock(C.TCPSendMutex());
+        if (C.IsDisconnected()) {
+            return false;
+        }
+        boost::asio::write(socket, boost::asio::buffer(Data, Size), ec);
+    }
     if (ec) {
         beammp_errorf("Failed to send raw data to client: {}", ec.message());
         return false;
@@ -1520,6 +1667,9 @@ bool TNetwork::SendLarge(TClient& c, std::vector<uint8_t> Data, bool isSync) {
 }
 
 bool TNetwork::Respond(TClient& c, const std::vector<uint8_t>& MSG, bool Rel, bool isSync) {
+    if (MSG.empty()) {
+        return false;
+    }
     char C = MSG.at(0);
     if (Rel || C == 'W' || C == 'Y' || C == 'V' || C == 'E' || (C != 'u' && compressBound(MSG.size()) > 1024) || (C == 'u' && MSG.size() > 1200)) {
         if (C == 'O' || C == 'T' || MSG.size() > 1000) {
@@ -1573,24 +1723,42 @@ bool TNetwork::SyncClient(const std::weak_ptr<TClient>& c) {
                     return false;
                 }
                 res = Respond(*LockedClient, StringToVector(v.DataAsPacket(client->GetRoles(), client->GetName(), client->GetID())), true, true);
+                if (!res) {
+                    Return = true;
+                    return false;
+                }
             }
         }
 
         return true;
     });
-    LockedClient->SetIsSyncing(false);
     if (Return) {
+        LockedClient->SetIsSyncing(false);
         return res;
     }
+    // Set IsSynced BEFORE clearing IsSyncing so Looper never sees an unsynced gap.
     LockedClient->SetIsSynced(true);
+    LockedClient->SetIsSyncing(false);
     beammp_info(LockedClient->GetName() + (" is now synced!"));
     return true;
 }
 
 void TNetwork::SendToAll(TClient* c, const std::vector<uint8_t>& Data, bool Self, bool Rel) {
+    if (Data.empty()) {
+        return;
+    }
     if (!Self)
         beammp_assert(c);
     char C = Data.at(0);
+    const bool isReliable = Rel || C == 'W' || C == 'Y' || C == 'V' || C == 'E'
+        || (C != 'u' && compressBound(Data.size()) > 1024)
+        || (C == 'u' && Data.size() > 1200);
+    const bool shouldCompressTcp = isReliable && (C == 'O' || C == 'T' || Data.size() > 1000) && Data.size() > 400;
+    std::vector<uint8_t> CompressedData;
+    if (shouldCompressTcp) {
+        CompressedData = Data;
+        CompressProperly(CompressedData);
+    }
     bool ret = true;
     mServer.ForEachClient([&](std::weak_ptr<TClient> ClientPtr) -> bool {
         std::shared_ptr<TClient> Client { nullptr };
@@ -1604,20 +1772,8 @@ void TNetwork::SendToAll(TClient* c, const std::vector<uint8_t>& Data, bool Self
         }
         if (Self || Client.get() != c) {
             if (Client->IsSynced() || Client->IsSyncing()) {
-                if (Rel || C == 'W' || C == 'Y' || C == 'V' || C == 'E' || (C != 'u' && compressBound(Data.size()) > 1024) || (C == 'u' && Data.size() > 1200)) {
-                    if (C == 'O' || C == 'T' || Data.size() > 1000) {
-                        if (Data.size() > 400) {
-                            auto CompressedData = Data;
-                            CompressProperly(CompressedData);
-                            Client->EnqueuePacket(CompressedData);
-                        } else {
-                            Client->EnqueuePacket(Data);
-                        }
-                        // ret = SendLarge(*Client, Data);
-                    } else {
-                        Client->EnqueuePacket(Data);
-                        // ret = TCPSend(*Client, Data);
-                    }
+                if (isReliable) {
+                    Client->EnqueuePacket(shouldCompressTcp ? CompressedData : Data);
                 } else {
                     ret = UDPSend(*Client, Data);
                 }
@@ -1683,7 +1839,20 @@ std::vector<uint8_t> TNetwork::UDPRcvFromClient(boost::asio::ip::udp::endpoint& 
     boost::system::error_code ec;
     const auto Rcv = mUDPSock.receive_from(boost::asio::mutable_buffer(Ret.data(), Ret.size()), ClientEndpoint, 0, ec);
     if (ec) {
-        beammp_errorf("UDP recvfrom() failed: {}", ec.message());
+        const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+        int64_t lastMs = mLastUdpRcvWarnMs.load(std::memory_order_relaxed);
+        if (nowMs - lastMs >= 5000 && mLastUdpRcvWarnMs.compare_exchange_strong(lastMs, nowMs, std::memory_order_relaxed)) {
+            const uint64_t suppressed = mSuppressedUdpRcvWarns.exchange(0, std::memory_order_relaxed);
+            if (suppressed > 0) {
+                beammp_errorf("UDP recvfrom() failed: {} ({} similar errors suppressed)", ec.message(), suppressed);
+            } else {
+                beammp_errorf("UDP recvfrom() failed: {}", ec.message());
+            }
+        } else {
+            mSuppressedUdpRcvWarns.fetch_add(1, std::memory_order_relaxed);
+        }
         return { };
     }
     beammp_assert(Rcv <= Ret.size());
