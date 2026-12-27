@@ -10,6 +10,13 @@ on:
 
 env:
   CMAKE_BUILD_TYPE: Release
+  VCPKG_COMMIT: "5bf0c55239da398b8c6f450818c9e28d36bf9966"
+
+# Note on vcpkg binary caching:
+# lukka/run-vcpkg@v11 caches the vcpkg tool itself by default (doNotCache: false).
+# For compiled port archives, we use the 'files' backend backed by actions/cache@v4
+# instead of 'x-gha', because 'x-gha' was deprecated/removed with Cache API v1.
+# Cache misses simply build normally and populate the cache at post-job.
 
 jobs:
   build-server-ubuntu24:
@@ -22,11 +29,24 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y liblua5.3-0 liblua5.3-dev curl zip unzip tar cmake make git g++ ninja-build pkg-config
 
+      - name: Prepare vcpkg binary cache
+        run: |
+          mkdir -p "$RUNNER_WORKSPACE/vcpkg_archives"
+          echo "VCPKG_BINARY_SOURCES=clear;files,$RUNNER_WORKSPACE/vcpkg_archives,readwrite" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.workspace }}/vcpkg_archives
+          key: vcpkg-bin-server-ubuntu24-${{ hashFiles('server/vcpkg.json') }}-${{ env.VCPKG_COMMIT }}
+          restore-keys: |
+            vcpkg-bin-server-ubuntu24-
+
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgDirectory: "${{ runner.workspace }}/vcpkg"
-          vcpkgGitCommitId: "5bf0c55239da398b8c6f450818c9e28d36bf9966"
+          vcpkgGitCommitId: "${{ env.VCPKG_COMMIT }}"
           vcpkgJsonGlob: "**/server/vcpkg.json"
 
       - name: Configure BeamMP-Server
@@ -57,6 +77,58 @@ jobs:
           name: BeamMP-Server-ubuntu24.04-x86_64
           path: server/build/BeamMP-Server
 
+  build-server-windows:
+    runs-on: windows-latest
+    env:
+      VCPKG_DEFAULT_TRIPLET: x64-windows-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare vcpkg binary cache
+        run: |
+          $cacheDir = Join-Path $env:RUNNER_WORKSPACE "vcpkg_archives"
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          "VCPKG_BINARY_SOURCES=clear;files,$cacheDir,readwrite" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.workspace }}/vcpkg_archives
+          key: vcpkg-bin-server-win64-${{ hashFiles('server/vcpkg.json') }}-${{ env.VCPKG_COMMIT }}
+          restore-keys: |
+            vcpkg-bin-server-win64-
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: "${{ runner.workspace }}/vcpkg"
+          vcpkgGitCommitId: "${{ env.VCPKG_COMMIT }}"
+          vcpkgJsonGlob: "**/server/vcpkg.json"
+
+      - name: Configure BeamMP-Server
+        working-directory: server
+        run: |
+          cmake -S . -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="${{ runner.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static `
+            -DBeamMP-Server_CHECKOUT_GIT_SUBMODULES=OFF `
+            -DBeamMP-Server_ENABLE_UNIT_TESTING=ON
+
+      - name: Build BeamMP-Server and tests
+        working-directory: server
+        run: cmake --build build --config Release --target BeamMP-Server BeamMP-Server-tests --parallel
+
+      - name: Run unit tests
+        working-directory: server
+        run: .\build\Release\BeamMP-Server-tests.exe
+
+      - name: Upload server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeamMP-Server-win64
+          path: server/build/Release/BeamMP-Server.exe
+
   build-launcher-windows:
     runs-on: windows-latest
     env:
@@ -64,20 +136,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Prepare vcpkg binary cache
+        run: |
+          $cacheDir = Join-Path $env:RUNNER_WORKSPACE "vcpkg_archives"
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          "VCPKG_BINARY_SOURCES=clear;files,$cacheDir,readwrite" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.workspace }}/vcpkg_archives
+          key: vcpkg-bin-launcher-win64-${{ hashFiles('launcher/vcpkg.json') }}-${{ env.VCPKG_COMMIT }}
+          restore-keys: |
+            vcpkg-bin-launcher-win64-
+
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgDirectory: "${{ runner.workspace }}/vcpkg"
-          vcpkgGitCommitId: "5bf0c55239da398b8c6f450818c9e28d36bf9966"
+          vcpkgGitCommitId: "${{ env.VCPKG_COMMIT }}"
           vcpkgJsonGlob: "**/launcher/vcpkg.json"
 
       - name: Configure BeamMP-Launcher
         working-directory: launcher
+        env:
+          LAUNCHER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.3.0' }}
         run: |
           cmake -S . -B build `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_TOOLCHAIN_FILE="${{ runner.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows-static
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static `
+            -DLAUNCHER_RELEASE_TAG="$env:LAUNCHER_RELEASE_TAG"
 
       - name: Build BeamMP-Launcher
         working-directory: launcher
@@ -107,7 +196,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-server-ubuntu24, build-launcher-windows, pack-client]
+    needs: [build-server-ubuntu24, build-server-windows, build-launcher-windows, pack-client]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -121,6 +210,7 @@ jobs:
           mkdir -p release_assets
           ls -R artifacts
           cp artifacts/BeamMP-Server-ubuntu24.04-x86_64/BeamMP-Server release_assets/BeamMP-Server-ubuntu24.04-x86_64
+          cp artifacts/BeamMP-Server-win64/BeamMP-Server.exe release_assets/BeamMP-Server-win64.exe
           cp artifacts/BeamMP-Launcher-win64/BeamMP-Launcher.exe release_assets/BeamMP-Launcher.exe
           cp artifacts/BeamMP-client-zip/dist/BeamMP.zip release_assets/BeamMP.zip
           cp artifacts/BeamMP-client-zip/tools/gen_manifest.py release_assets/gen_manifest.py
