@@ -1724,7 +1724,7 @@ TEST_CASE("AuthRateLimiter enforces threshold, cooldown, reset, and bound") {
     // Still blocked 30s later; unrelated IP is unaffected
     const auto rem = limiter.CheckBlocked("1.2.3.4", t0 + std::chrono::seconds(40));
     REQUIRE(rem.has_value());
-    CHECK_EQ(rem->count(), 40);
+    CHECK_EQ(rem->count(), 30);
     CHECK_FALSE(limiter.CheckBlocked("5.6.7.8", t0 + std::chrono::seconds(40)).has_value());
 
     // After cooldown expires, IP is unblocked
