@@ -186,6 +186,7 @@ local function onReset()
 	remoteData.acc:set(0,0,0)
 	remoteData.racc:set(0,0,0)
 	remoteData.timer = -1
+	remoteData.localSimspeed = 1
 	remoteData.clockSynced = false
 	remoteData.directPredict = 0
 	framesSinceReset = 0
@@ -203,10 +204,15 @@ local function update(dtSim)
 end
 
 local function applyRemoteState(tim, ping, px, py, pz, vx, vy, vz, qx, qy, qz, qw, rvx, rvy, rvz, isClockSynced, localServerMs, isTp)
+	if not simSpeedReal or simSpeedReal <= 0 then return end
 	local simspeedfraction = 1 / simSpeedReal
 	if not isFiniteNumber(tim) then return end
 	if not isFiniteVec3(px, py, pz) or not isFiniteVec3(vx, vy, vz) or not isFiniteQuat(qx, qy, qz, qw) or not isFiniteVec3(rvx, rvy, rvz) then
 		log('W', 'applyRemoteState', 'skipped invalid non-finite remote state values')
+		return
+	end
+	if (qx*qx + qy*qy + qz*qz + qw*qw) < 1e-6 then
+		log('W', 'applyRemoteState', 'skipped degenerate quaternion')
 		return
 	end
 	if not isFiniteNumber(ping) then ping = 0 end
@@ -411,7 +417,7 @@ local function updateGFX(dt)
 
 	-- Time-based reset settle (0.12s) behaves consistently across 20 FPS and 144 FPS.
 	local forceResetTp = (not didResetTeleport and timeSinceReset >= 0.12)
-	if timeSinceReset >= 0.10 and framesSinceReset >= 2 then
+	if timeSinceReset >= 0.12 and framesSinceReset >= 2 then
 		if forceTpPending or forceResetTp or tpTimer > (tpDelayAdd + abs(predictTime)) or posErrorLenSq > tpDist2*tpDist2 or rotErrorLenSq > tpRot2*tpRot2 then
 			local wasForced = forceTpPending
 			forceTpPending = false
@@ -425,8 +431,9 @@ local function updateGFX(dt)
 			local tpPos = pos - velocityVE.cogRel:rotated(rot)
 
 			local noCounterVelocity = (forceResetTp or not didResetTeleport or wasForced) and 1 or 0
+			local forceTp = wasForced or forceResetTp
 			didResetTeleport = true
-			local posData = {pos = tpPos, vel = vel, vehVel = vehVel, rot = rot, rvel = rvel, noCounter = noCounterVelocity, forceTp = wasForced}
+			local posData = {pos = tpPos, vel = vel, vehVel = vehVel, rot = rot, rvel = rvel, noCounter = noCounterVelocity, forceTp = forceTp}
 			obj:queueGameEngineLua("positionGE.setPositionRotationVelocity("..obj:getID()..","..serialize(posData)..")")
 
 			remoteVelSmoother:set(remoteData.vel)
@@ -462,7 +469,7 @@ local function updateGFX(dt)
 	local targetRaccMul = 1 - min(max(push3(targetRacc):dot(raccError)/(targetRacc:squaredLength()+maxRaccError*maxRaccError*dt),0),1)
 	targetRacc:setScaled(targetRaccMul)
 
-	if timeSinceReset >= 0.10 and framesSinceReset >= 2 then
+	if timeSinceReset >= 0.12 and framesSinceReset >= 2 then
 		if targetRacc:squaredLength() > minRotForce*minRotForce or vehVel:squaredLength() > 1 then
 			velocityVE.addAngularVelocity(targetAcc.x, targetAcc.y, targetAcc.z, targetRacc.x, targetRacc.y, targetRacc.z)
 		elseif targetAcc:squaredLength() > minPosForce*minPosForce then
@@ -494,6 +501,11 @@ local function getVehicleRotation()
 		return
 	end
 
+	if not isFiniteNumber(simSpeedReal) then
+		log('E', 'getVehicleRotation', 'skipped invalid non-finite simSpeedReal')
+		return
+	end
+
 	vel:setScaled(simSpeedReal)
 	rvel:setScaled(simSpeedReal)
 
@@ -512,6 +524,10 @@ local function getVehicleRotation()
 	local thr = ev.throttle or ev.throttle_input or 0
 	local brk = ev.brake or ev.brake_input or 0
 	local clt = ev.clutch or ev.clutch_input or 0
+	if not isFiniteNumber(steer) then steer = 0 end
+	if not isFiniteNumber(thr) then thr = 0 end
+	if not isFiniteNumber(brk) then brk = 0 end
+	if not isFiniteNumber(clt) then clt = 0 end
 	local flags = 0
 	if (ev.brakelights or 0) > 0.5 or brk > 0.05 then flags = flags + 4 end
 	if (ev.signal_left_input or 0) > 0.5 then flags = flags + 8 end

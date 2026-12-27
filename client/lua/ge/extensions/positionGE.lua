@@ -170,10 +170,7 @@ local function sendVehiclePosRot(data, gameVehicleID)
 	local serverVehicleID = MPVehicleGE.getServerVehicleID(gameVehicleID)
 	if not (serverVehicleID and MPVehicleGE.isOwn(gameVehicleID)) then return end
 
-	local useBin = settings.getValue("useBinaryPos")
-	if useBin == nil then useBin = true end
-
-	if useBin and type(data) == "string" and string.sub(data, 1, 2) == "F|" then
+	if type(data) == "string" and string.sub(data, 1, 2) == "F|" then
 		local px, py, pz, vx, vy, vz, qx, qy, qz, qw, rvx, rvy, rvz, s, t, b, c, flagsMask, simSpeed = string.match(
 			data,
 			"^F|([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+),([^,]+)$"
@@ -232,7 +229,7 @@ local function sendVehiclePosRot(data, gameVehicleID)
 		end
 	end
 
-	MPGameNetwork.send(MPNetworkHelpers.generatePacketBuffer('Zp', serverVehicleID, data))
+	log('W', 'sendVehiclePosRot', 'Ignored malformed position payload for ' .. tostring(serverVehicleID))
 end
 
 local function deliverBinaryToVE(serverVehicleID, item, tpFlag)
@@ -513,7 +510,9 @@ local function setPositionRotationVelocity(gameVehicleID, positionData)
 end
 
 local function setActualSimSpeed(speed)
-	actualSimSpeed = speed * (1 / simTimeAuthority.getReal())
+	local realSpeed = simTimeAuthority.getReal()
+	if not realSpeed or realSpeed <= 0 then return end
+	actualSimSpeed = speed * (1 / realSpeed)
 end
 
 local function getActualSimSpeed()
@@ -542,13 +541,13 @@ local function onPreRender(dt)
 end
 
 local function syncBinaryModeToVE()
-	local useBin = settings.getValue("useBinaryPos")
-	if useBin == nil then useBin = true end
-	be:queueAllObjectLua("if MPInputsVE and MPInputsVE.setBinaryMode then MPInputsVE.setBinaryMode(" .. (useBin and "true" or "false") .. ") end")
+	be:queueAllObjectLua("if MPInputsVE and MPInputsVE.setBinaryMode then MPInputsVE.setBinaryMode(true) end")
 end
 
 local function resetSessionState()
-	jbuf = {}
+	for k in pairs(jbuf) do
+		jbuf[k] = nil
+	end
 	sendSeq = {}
 	tpBurstLeft = {}
 	localMeta = {}
@@ -559,7 +558,6 @@ local function resetSessionState()
 	clockSynced = false
 	clockSyncSamples = 0
 	clockSyncTimer = 0
-	M.posSmoother = jbuf
 end
 
 local function onVehicleDestroyed(gameVehicleID)
@@ -580,7 +578,9 @@ local function onUpdate(dtReal, dtSim, dtRaw)
 			wasConnected = true
 			syncBinaryModeToVE()
 		end
-		setActualSimSpeed(dtSim / dtRaw)
+		if dtRaw and dtRaw > 0 then
+			setActualSimSpeed(dtSim / dtRaw)
+		end
 		local simSpeed = simTimeAuthority.getReal() * (simTimeAuthority.getPause() and 0 or 1)
 		if targetGameSpeed ~= simSpeed then
 			be:queueAllObjectLua("if positionVE then positionVE.setGameSpeed("..simSpeed..") end")

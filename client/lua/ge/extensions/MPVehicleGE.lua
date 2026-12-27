@@ -2042,12 +2042,15 @@ local function onServerVehicleEdited(serverID, data)
 	local owner = vehicles[serverID]:getOwner()
 	if not owner.vehicles.IDs[serverID] then owner:addVehicle(vehicles[serverID]) end
 
-	local saveVehicleRot = players_vehicle_configs[serverID].rot
-	local saveVehiclePos = players_vehicle_configs[serverID].pos
+	local prevCfg = players_vehicle_configs[serverID]
+	local saveVehicleRot = prevCfg and prevCfg.rot or nil
+	local saveVehiclePos = prevCfg and prevCfg.pos or nil
 
 	players_vehicle_configs[serverID] = decodedData
-	players_vehicle_configs[serverID].pos = saveVehiclePos
-	players_vehicle_configs[serverID].rot = saveVehicleRot
+	if players_vehicle_configs[serverID] then
+		players_vehicle_configs[serverID].pos = saveVehiclePos
+		players_vehicle_configs[serverID].rot = saveVehicleRot
+	end
 
 
 	if settings.getValue("enableSpawnQueue") and not (settings.getValue("queueSkipUnicycle") and decodedData.jbm == "unicycle") then
@@ -2108,17 +2111,25 @@ local function onServerVehicleRemoved(serverVehicleID)
 	end
 end
 
+local function isFiniteNum(n)
+	return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
 --============================ ON VEHICLE RESETTED (SERVER) ============================
 local function onServerVehicleResetted(serverVehicleID, data)
 	--print("Reset Event Received for a player")
 	local gameVehicleID = getGameVehicleID(serverVehicleID) -- Get game ID
 	if localCounter - (lastResetTime[serverVehicleID] or 0) > 0.05 then
-		if gameVehicleID then
+		lastResetTime[serverVehicleID] = localCounter
+		if gameVehicleID and gameVehicleID ~= -1 then
 			local veh = getObjectByID(gameVehicleID) -- Get associated vehicle
 			if veh then
 				local pr = jsonDecode(data) -- Decoded data
 				veh:queueLuaCommand("extensions.hook(\"onBeamMPVehicleReset\")")
-				if pr then
+				if pr and pr.pos and pr.rot
+					and isFiniteNum(pr.pos.x) and isFiniteNum(pr.pos.y) and isFiniteNum(pr.pos.z)
+					and isFiniteNum(pr.rot.x) and isFiniteNum(pr.rot.y) and isFiniteNum(pr.rot.z) and isFiniteNum(pr.rot.w)
+					and (pr.rot.x*pr.rot.x + pr.rot.y*pr.rot.y + pr.rot.z*pr.rot.z + pr.rot.w*pr.rot.w) >= 1e-6 then
 					veh:setPositionRotation(pr.pos.x, pr.pos.y, pr.pos.z, pr.rot.x, pr.rot.y, pr.rot.z, pr.rot.w) -- Apply position
 					veh:resetBrokenFlexMesh() -- setPositionRotation resets the vehicle but not the FlexMesh so we need to do that manually
 				else
@@ -2130,7 +2141,6 @@ local function onServerVehicleResetted(serverVehicleID, data)
 			log('E', "onServerVehicleResetted", "gameVehicleID for "..serverVehicleID.." not found")
 		end
 	end
-	lastResetTime[serverVehicleID] = localCounter
 end
 
 local function onServerVehicleCoupled(serverVehicleID, data)
@@ -2842,6 +2852,7 @@ local function onDisconnect()
 	end
 	vehicles = {}
 	missingServerIDLogged = {}
+	lastResetTime = {}
 end
 
 local function onPlayerLeft(name)
