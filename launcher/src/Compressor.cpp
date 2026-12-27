@@ -6,7 +6,9 @@
 
 
 #include "Logger.h"
+#include <algorithm>
 #include <span>
+#include <stdexcept>
 #include <vector>
 #include <zconf.h>
 #include <zlib.h>
@@ -33,9 +35,13 @@ std::vector<char> Comp(std::span<const char> input) {
 }
 
 std::vector<char> DeComp(std::span<const char> input) {
+    if (input.empty()) {
+        return {};
+    }
+    constexpr size_t MAX_DECOMPRESSION_BUFFER_SIZE = 30 * 1024 * 1024;
     std::vector<char> output_buffer(std::min<size_t>(input.size() * 5, 15 * 1024 * 1024));
 
-    uLongf output_size = output_buffer.size();
+    uLongf output_size = static_cast<uLongf>(output_buffer.size());
 
     while (true) {
         int res = uncompress(
@@ -44,18 +50,20 @@ std::vector<char> DeComp(std::span<const char> input) {
             reinterpret_cast<const Bytef*>(input.data()),
             static_cast<uLongf>(input.size()));
         if (res == Z_BUF_ERROR) {
-            if (output_buffer.size() > 30 * 1024 * 1024) {
+            if (output_buffer.size() >= MAX_DECOMPRESSION_BUFFER_SIZE) {
                 throw std::runtime_error("decompressed packet size of 30 MB exceeded");
             }
-            debug("zlib uncompress() failed, trying with 2x buffer size of " + std::to_string(output_buffer.size() * 2));
-            output_buffer.resize(output_buffer.size() * 2);
-            output_size = output_buffer.size();
+            const size_t new_size = std::min<size_t>(output_buffer.size() * 2, MAX_DECOMPRESSION_BUFFER_SIZE);
+            debug("zlib uncompress() failed, trying with buffer size of " + std::to_string(new_size));
+            output_buffer.resize(new_size);
+            output_size = static_cast<uLongf>(output_buffer.size());
         } else if (res != Z_OK) {
             error("zlib uncompress() failed (code: " + std::to_string(res) + ", message: " + zError(res) + ")");
             throw std::runtime_error("zlib uncompress() failed");
-        } else if (res == Z_OK) {
+        } else {
             break;
         }
-    }    output_buffer.resize(output_size);
+    }
+    output_buffer.resize(output_size);
     return output_buffer;
 }
