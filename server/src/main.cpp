@@ -249,7 +249,7 @@ int BeamMPServerMain(MainArguments Arguments) {
                 }
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     Application::SetSubsystemStatus("Main", Application::Status::Shutdown);
     beammp_info("Shutdown.");

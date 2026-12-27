@@ -50,6 +50,9 @@
 #include <zlib.h>
 #ifdef BEAMMP_WINDOWS
 #include <mstcpip.h>
+#elif defined(BEAMMP_LINUX) || defined(BEAMMP_APPLE)
+#include <sys/socket.h>
+#include <sys/time.h>
 #endif
 
 typedef boost::asio::detail::socket_option::integer<SOL_SOCKET, SO_RCVTIMEO> rcv_timeout_option;
@@ -326,26 +329,70 @@ TNetwork::TNetwork(TServer& Server, TPPSMonitor& PPSMonitor, TResourceManager& R
     : mServer(Server)
     , mPPSMonitor(PPSMonitor)
     , mUDPSock(Server.IoCtx())
+    , mTCPAcceptor(Server.IoCtx())
     , mResourceManager(ResourceManager)
     , mConnectionLimiter(MAX_CONCURRENT_CONNECTIONS, MAX_GLOBAL_CONNECTIONS) {
     Application::SetSubsystemStatus("TCPNetwork", Application::Status::Starting);
     Application::SetSubsystemStatus("UDPNetwork", Application::Status::Starting);
     Application::RegisterShutdownHandler([&] {
-        Application::SetSubsystemStatus("UDPNetwork", Application::Status::ShuttingDown);
-        if (mUDPThread.joinable()) {
-            mUDPThread.detach();
-        }
-        Application::SetSubsystemStatus("UDPNetwork", Application::Status::Shutdown);
+        ShutdownUDP();
     });
     Application::RegisterShutdownHandler([&] {
-        Application::SetSubsystemStatus("TCPNetwork", Application::Status::ShuttingDown);
-        if (mTCPThread.joinable()) {
-            mTCPThread.detach();
-        }
-        Application::SetSubsystemStatus("TCPNetwork", Application::Status::Shutdown);
+        ShutdownTCP();
     });
     mTCPThread = std::thread(&TNetwork::TCPServerMain, this);
     mUDPThread = std::thread(&TNetwork::UDPServerMain, this);
+}
+
+TNetwork::~TNetwork() {
+    ShutdownUDP();
+    ShutdownTCP();
+}
+
+void TNetwork::ShutdownUDP() {
+    Application::SetSubsystemStatus("UDPNetwork", Application::Status::ShuttingDown);
+    {
+        std::lock_guard<std::mutex> SendLock(mUDPSendMutex);
+        boost::system::error_code ec;
+        if (mUDPSock.is_open()) {
+            mUDPSock.cancel(ec);
+            mUDPSock.close(ec);
+        }
+    }
+    if (mUDPThread.joinable()) {
+        if (mUDPThread.get_id() == std::this_thread::get_id()) {
+            mUDPThread.detach();
+        } else {
+            mUDPThread.join();
+        }
+    }
+    Application::SetSubsystemStatus("UDPNetwork", Application::Status::Shutdown);
+}
+
+void TNetwork::ShutdownTCP() {
+    Application::SetSubsystemStatus("TCPNetwork", Application::Status::ShuttingDown);
+    {
+        std::lock_guard<std::mutex> AcceptorLock(mTCPAcceptorMutex);
+        boost::system::error_code ec;
+        if (mTCPAcceptor.is_open()) {
+            mTCPAcceptor.cancel(ec);
+            mTCPAcceptor.close(ec);
+        }
+    }
+    if (mTCPThread.joinable()) {
+        if (mTCPThread.get_id() == std::this_thread::get_id()) {
+            mTCPThread.detach();
+        } else {
+            mTCPThread.join();
+        }
+    }
+    {
+        std::unique_lock<std::mutex> Lock(mIdentifyDoneMutex);
+        mIdentifyDoneCv.wait_for(Lock, std::chrono::seconds(3), [this] {
+            return mActiveIdentifyThreads.load(std::memory_order_acquire) == 0;
+        });
+    }
+    Application::SetSubsystemStatus("TCPNetwork", Application::Status::Shutdown);
 }
 
 void TNetwork::UDPServerMain() {
@@ -362,33 +409,55 @@ void TNetwork::UDPServerMain() {
 
     boost::asio::ip::udp::endpoint UdpListenEndpoint(address, uint16_t(Application::Settings.getAsInt(Settings::Key::General_Port)));
 
-    mUDPSock.open(UdpListenEndpoint.protocol(), ec);
+    {
+        std::lock_guard<std::mutex> SendLock(mUDPSendMutex);
+        if (Application::IsShuttingDown()) {
+            return;
+        }
+        mUDPSock.open(UdpListenEndpoint.protocol(), ec);
+    }
     if (ec) {
         beammp_error("open() failed: " + ec.message());
         std::this_thread::sleep_for(std::chrono::seconds(5));
         Application::GracefullyShutdown();
         return;
     }
-    if (UdpListenEndpoint.address().is_v6()) {
-        // set IP_V6ONLY to false to allow both v4 and v6
-        boost::asio::ip::v6_only option(false);
-        mUDPSock.set_option(option, ec);
-        if (ec) {
-            beammp_warnf("Failed to unset IP_V6ONLY on UDP, only IPv6 will work: {}", ec.message());
-        }
-    }
-#ifdef BEAMMP_WINDOWS
     {
-        DWORD bytesReturned = 0;
-        BOOL newBehavior = FALSE;
-        if (WSAIoctl(mUDPSock.native_handle(), SIO_UDP_CONNRESET,
-                &newBehavior, sizeof(newBehavior),
-                nullptr, 0, &bytesReturned, nullptr, nullptr) == SOCKET_ERROR) {
-            beammp_warnf("Failed to disable SIO_UDP_CONNRESET on UDP socket: {}", WSAGetLastError());
+        std::lock_guard<std::mutex> SendLock(mUDPSendMutex);
+        if (Application::IsShuttingDown() || !mUDPSock.is_open()) {
+            return;
         }
-    }
+        if (UdpListenEndpoint.address().is_v6()) {
+            // set IP_V6ONLY to false to allow both v4 and v6
+            boost::asio::ip::v6_only option(false);
+            mUDPSock.set_option(option, ec);
+            if (ec) {
+                beammp_warnf("Failed to unset IP_V6ONLY on UDP, only IPv6 will work: {}", ec.message());
+            }
+        }
+#ifdef BEAMMP_WINDOWS
+        {
+            DWORD bytesReturned = 0;
+            BOOL newBehavior = FALSE;
+            if (WSAIoctl(mUDPSock.native_handle(), SIO_UDP_CONNRESET,
+                    &newBehavior, sizeof(newBehavior),
+                    nullptr, 0, &bytesReturned, nullptr, nullptr) == SOCKET_ERROR) {
+                beammp_warnf("Failed to disable SIO_UDP_CONNRESET on UDP socket: {}", WSAGetLastError());
+            }
+        }
+#elif defined(BEAMMP_LINUX) || defined(BEAMMP_APPLE)
+        {
+            // Ensure blocking receive_from() wakes promptly on shutdown so mUDPThread.join() cannot hang.
+            timeval rcvTimeout {};
+            rcvTimeout.tv_sec = 0;
+            rcvTimeout.tv_usec = 250000;
+            if (::setsockopt(mUDPSock.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, sizeof(rcvTimeout)) != 0) {
+                beammp_warnf("Failed to set SO_RCVTIMEO on UDP socket: {}", std::strerror(errno));
+            }
+        }
 #endif
-    mUDPSock.bind(UdpListenEndpoint, ec);
+        mUDPSock.bind(UdpListenEndpoint, ec);
+    }
     if (ec) {
         beammp_error("bind() failed: " + ec.message());
         std::this_thread::sleep_for(std::chrono::seconds(5));
@@ -403,13 +472,18 @@ void TNetwork::UDPServerMain() {
             boost::asio::ip::udp::endpoint remote_client_ep { };
             std::vector<uint8_t> Data = UDPRcvFromClient(remote_client_ep);
             if (Data.empty()) {
+                if (Application::IsShuttingDown()) {
+                    break;
+                }
                 continue;
             }
             if (Data.size() == 1 && Data.at(0) == 'P') {
                 std::lock_guard<std::mutex> SendLock(mUDPSendMutex);
-                mUDPSock.send_to(boost::asio::const_buffer("P", 1), remote_client_ep, { }, ec);
-                // ignore errors
-                (void)ec;
+                if (!Application::IsShuttingDown() && mUDPSock.is_open()) {
+                    mUDPSock.send_to(boost::asio::const_buffer("P", 1), remote_client_ep, { }, ec);
+                    // ignore errors
+                    (void)ec;
+                }
                 continue;
             }
             if (Data.size() < 2 || Data.at(1) != ':') {
@@ -448,6 +522,9 @@ void TNetwork::UDPServerMain() {
                 beammp_debugf("Ignored UDP packet for Client {} due to remote address mismatch. Source: {}, Client: {}", ID, remote_client_ep.address().to_string(), clientAddr.address().to_string());
             }
         } catch (const std::exception& e) {
+            if (Application::IsShuttingDown()) {
+                break;
+            }
             beammp_warnf("Failed to receive/parse packet via UDP: {}", e.what());
         }
     }
@@ -466,49 +543,58 @@ void TNetwork::TCPServerMain() {
     boost::asio::ip::tcp::endpoint ListenEp(address,
         uint16_t(Application::Settings.getAsInt(Settings::Key::General_Port)));
 
-    boost::asio::ip::tcp::acceptor Acceptor(mServer.IoCtx());
-    Acceptor.open(ListenEp.protocol(), ec);
+    {
+        std::lock_guard<std::mutex> AcceptorLock(mTCPAcceptorMutex);
+        if (Application::IsShuttingDown()) {
+            return;
+        }
+        mTCPAcceptor.open(ListenEp.protocol(), ec);
+    }
     if (ec) {
         beammp_errorf("Failed to open TCP acceptor: {}", ec.message());
         Application::GracefullyShutdown();
         return;
     }
-    Acceptor.set_option(socket_base::reuse_address(true), ec);
-    if (ec) {
-        beammp_warnf("Failed to set reuse_address on TCP acceptor: {}", ec.message());
-    }
-    if (ListenEp.address().is_v6()) {
-        // set IP_V6ONLY to false to allow both v4 and v6
-        boost::asio::ip::v6_only option(false);
-        Acceptor.set_option(option, ec);
-        if (ec) {
-            beammp_warnf("Failed to unset IP_V6ONLY on TCP, only IPv6 will work: {}", ec.message());
+    {
+        std::lock_guard<std::mutex> AcceptorLock(mTCPAcceptorMutex);
+        if (Application::IsShuttingDown() || !mTCPAcceptor.is_open()) {
+            return;
         }
+        mTCPAcceptor.set_option(socket_base::reuse_address(true), ec);
+        if (ec) {
+            beammp_warnf("Failed to set reuse_address on TCP acceptor: {}", ec.message());
+        }
+        if (ListenEp.address().is_v6()) {
+            // set IP_V6ONLY to false to allow both v4 and v6
+            boost::asio::ip::v6_only option(false);
+            mTCPAcceptor.set_option(option, ec);
+            if (ec) {
+                beammp_warnf("Failed to unset IP_V6ONLY on TCP, only IPv6 will work: {}", ec.message());
+            }
 #if defined(BEAMMP_FREEBSD)
-        beammp_warnf("WARNING: On FreeBSD, for IPv4 to work, you must run `sysctl net.inet6.ip6.v6only=0`!");
-        beammp_debugf("This is due to an annoying detail in the *BSDs: In the name of security, unsetting the IPV6_V6ONLY option does not work by default (but does not fail???), as it allows IPv4 mapped IPv6 like ::ffff:127.0.0.1, which they deem a security issue. For more information, see RFC 2553, section 3.7.");
+            beammp_warnf("WARNING: On FreeBSD, for IPv4 to work, you must run `sysctl net.inet6.ip6.v6only=0`!");
+            beammp_debugf("This is due to an annoying detail in the *BSDs: In the name of security, unsetting the IPV6_V6ONLY option does not work by default (but does not fail???), as it allows IPv4 mapped IPv6 like ::ffff:127.0.0.1, which they deem a security issue. For more information, see RFC 2553, section 3.7.");
 #endif
+        }
+        socket_base::linger LingerOpt { };
+        LingerOpt.enabled(false);
+        mTCPAcceptor.set_option(LingerOpt, ec);
+        if (ec) {
+            beammp_errorf("Failed to set up listening socket to not linger. "
+                          "This may cause the socket to refuse to bind(). Error: {}",
+                ec.message());
+        }
+        mTCPAcceptor.bind(ListenEp, ec);
+        if (!ec) {
+            mTCPAcceptor.listen(socket_base::max_listen_connections, ec);
+        }
     }
-    socket_base::linger LingerOpt { };
-    LingerOpt.enabled(false);
-    Acceptor.set_option(LingerOpt, ec);
     if (ec) {
-        beammp_errorf("Failed to set up listening socket to not linger. "
-                      "This may cause the socket to refuse to bind(). Error: {}",
-            ec.message());
-    }
-    Acceptor.bind(ListenEp, ec);
-    if (ec) {
-        beammp_errorf("bind() failed on {}:{}: {}",
+        if (Application::IsShuttingDown()) {
+            return;
+        }
+        beammp_errorf("bind()/listen() failed on {}:{}: {}",
             ListenEp.address().to_string(), static_cast<uint16_t>(ListenEp.port()), ec.message());
-        Application::GracefullyShutdown();
-        return;
-    }
-    Acceptor.listen(socket_base::max_listen_connections, ec);
-    if (ec) {
-        beammp_errorf("listen() failed, which is needed for the server to operate. "
-                      "Shutting down. Error: {}",
-            ec.message());
         Application::GracefullyShutdown();
         return;
     }
@@ -521,8 +607,11 @@ void TNetwork::TCPServerMain() {
                 beammp_debug("shutdown during TCP wait for accept loop");
                 break;
             }
-            boost::asio::ip::tcp::socket ClientSocket = Acceptor.accept(ec);
+            boost::asio::ip::tcp::socket ClientSocket = mTCPAcceptor.accept(ec);
             if (ec) {
+                if (Application::IsShuttingDown()) {
+                    break;
+                }
                 beammp_errorf("Failed to accept() new client: {}", ec.message());
                 continue;
             }
@@ -545,9 +634,37 @@ void TNetwork::TCPServerMain() {
             // move-swap to avoid copy ctor (deleted)
             auto Guard = std::move(MaybeGuard.value());
             TConnection Conn { std::move(ClientSocket), ClientEp };
-            std::thread ID(&TNetwork::Identify, this, std::move(Conn), std::move(Guard));
-            ID.detach(); // TODO: Add to a queue and attempt to join periodically
+            mActiveIdentifyThreads.fetch_add(1, std::memory_order_acq_rel);
+            try {
+                std::thread ID(
+                    [this](TConnection&& connArg, TConnectionLimiter::TGuard&& guardArg) {
+                        struct ScopedDecrement {
+                            TNetwork& Net;
+                            ~ScopedDecrement() {
+                                {
+                                    std::lock_guard<std::mutex> lock(Net.mIdentifyDoneMutex);
+                                    Net.mActiveIdentifyThreads.fetch_sub(1, std::memory_order_acq_rel);
+                                }
+                                Net.mIdentifyDoneCv.notify_all();
+                            }
+                        } decrem { *this };
+                        Identify(std::move(connArg), std::move(guardArg));
+                    },
+                    std::move(Conn),
+                    std::move(Guard));
+                ID.detach();
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(mIdentifyDoneMutex);
+                    mActiveIdentifyThreads.fetch_sub(1, std::memory_order_acq_rel);
+                }
+                mIdentifyDoneCv.notify_all();
+                throw;
+            }
         } catch (const std::exception& e) {
+            if (Application::IsShuttingDown()) {
+                break;
+            }
             beammp_errorf("Exception in accept routine: {}", e.what());
         }
     } while (!Application::IsShuttingDown());
@@ -1806,6 +1923,9 @@ bool TNetwork::UDPSend(TClient& Client, const std::vector<uint8_t>& Data) {
     boost::system::error_code ec;
     {
         std::lock_guard<std::mutex> SendLock(mUDPSendMutex);
+        if (Application::IsShuttingDown() || !mUDPSock.is_open()) {
+            return false;
+        }
         mUDPSock.send_to(boost::asio::buffer(*Payload), Addr, 0, ec);
     }
     if (ec) {
@@ -1839,6 +1959,11 @@ std::vector<uint8_t> TNetwork::UDPRcvFromClient(boost::asio::ip::udp::endpoint& 
     boost::system::error_code ec;
     const auto Rcv = mUDPSock.receive_from(boost::asio::mutable_buffer(Ret.data(), Ret.size()), ClientEndpoint, 0, ec);
     if (ec) {
+        if (Application::IsShuttingDown()
+            || ec == boost::asio::error::would_block
+            || ec == boost::asio::error::try_again) {
+            return { };
+        }
         const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
                                   .count();

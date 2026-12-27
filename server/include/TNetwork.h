@@ -26,6 +26,8 @@
 #include <atomic>
 #include <boost/asio/ip/udp.hpp>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <span>
 #include <string_view>
 
@@ -75,6 +77,7 @@ private:
 class TNetwork {
 public:
     TNetwork(TServer& Server, TPPSMonitor& PPSMonitor, TResourceManager& ResourceManager);
+    ~TNetwork();
 
     [[nodiscard]] bool TCPSend(TClient& c, const std::vector<uint8_t>& Data, bool IsSync = false);
     [[nodiscard]] bool SendLarge(TClient& c, std::vector<uint8_t> Data, bool isSync = false);
@@ -100,15 +103,22 @@ public:
 private:
     void UDPServerMain();
     void TCPServerMain();
+    void ShutdownUDP();
+    void ShutdownTCP();
 
     TServer& mServer;
     TPPSMonitor& mPPSMonitor;
     boost::asio::ip::udp::socket mUDPSock;
+    boost::asio::ip::tcp::acceptor mTCPAcceptor;
     TResourceManager& mResourceManager;
     std::thread mUDPThread;
     std::thread mTCPThread;
     std::mutex mOpenIDMutex;
     std::mutex mUDPSendMutex;
+    std::mutex mTCPAcceptorMutex;
+    std::atomic<int> mActiveIdentifyThreads { 0 };
+    std::mutex mIdentifyDoneMutex;
+    std::condition_variable mIdentifyDoneCv;
     std::atomic<int64_t> mLastUdpWarnMs { 0 };
     std::atomic<uint64_t> mSuppressedUdpWarns { 0 };
     std::atomic<int64_t> mLastUdpRcvWarnMs { 0 };
