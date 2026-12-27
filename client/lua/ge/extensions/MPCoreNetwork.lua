@@ -192,6 +192,13 @@ local function send(data)
 			handleConnectionClosed(flushErr == "closed")
 			return
 		end
+		if TCPLauncherSocket == nop then return end
+		if outboxHead <= outboxTail then
+			if not enqueueOutbox(packet) then
+				handleConnectionClosed(true)
+			end
+			return
+		end
 	end
 
 	local bytes, error, index = TCPLauncherSocket:send(packet)
