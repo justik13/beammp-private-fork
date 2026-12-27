@@ -397,13 +397,16 @@ static constexpr size_t MAX_DECOMPRESSION_BUFFER_SIZE = 30 * 1024 * 1024;
 
 std::vector<uint8_t> DeComp(std::span<const uint8_t> input) {
     beammp_debugf("got {} bytes of input data", input.size());
+    if (input.empty()) {
+        return {};
+    }
 
     // start with a decompression buffer of 5x the input size, clamped to a maximum of 15 MB.
     // this buffer can and will grow, but we don't want to start it too large. A 5x compression ratio
     // is pretty optimistic.
     std::vector<uint8_t> output_buffer(std::min<size_t>(input.size() * 5, STARTING_MAX_DECOMPRESSION_BUFFER_SIZE));
 
-    uLongf output_size = output_buffer.size();
+    uLongf output_size = static_cast<uLongf>(output_buffer.size());
 
     while (true) {
         int res = uncompress(
@@ -421,9 +424,9 @@ std::vector<uint8_t> DeComp(std::span<const uint8_t> input) {
                 throw std::runtime_error(fmt::format("decompressed packet size of {} bytes exceeded", MAX_DECOMPRESSION_BUFFER_SIZE));
             }
             // if decompression fails, we double the buffer size (up to the allowed limit) and try again
-            output_buffer.resize(std::max<size_t>(output_buffer.size() * 2, MAX_DECOMPRESSION_BUFFER_SIZE));
+            output_buffer.resize(std::min<size_t>(output_buffer.size() * 2, MAX_DECOMPRESSION_BUFFER_SIZE));
             beammp_warnf("zlib uncompress() failed, trying with a larger buffer size of {}", output_buffer.size());
-            output_size = output_buffer.size();
+            output_size = static_cast<uLongf>(output_buffer.size());
         } else if (res != Z_OK) {
             beammp_error("zlib uncompress() failed: " + std::to_string(res));
             if (res == Z_DATA_ERROR) {
@@ -437,6 +440,21 @@ std::vector<uint8_t> DeComp(std::span<const uint8_t> input) {
     }
     output_buffer.resize(output_size);
     return output_buffer;
+}
+
+TEST_CASE("Comp/DeComp empty input and round-trip") {
+    const std::vector<uint8_t> empty;
+    CHECK(DeComp(empty).empty());
+
+    const std::string payload = "BeamMP-Server decompression round-trip test payload! ";
+    std::string repeated;
+    for (int i = 0; i < 100; ++i) {
+        repeated += payload;
+    }
+    std::vector<uint8_t> input(repeated.begin(), repeated.end());
+    auto compressed = Comp(input);
+    auto decompressed = DeComp(compressed);
+    CHECK_EQ(decompressed, input);
 }
 
 std::vector<uint8_t> Comp(std::span<const uint8_t> input) {

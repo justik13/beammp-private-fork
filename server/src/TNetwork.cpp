@@ -446,38 +446,51 @@ void TNetwork::TCPServerMain() {
     boost::asio::ip::tcp::endpoint ListenEp(address,
         uint16_t(Application::Settings.getAsInt(Settings::Key::General_Port)));
 
-    boost::asio::ip::tcp::socket Listener(mServer.IoCtx());
-    Listener.open(ListenEp.protocol(), ec);
+    boost::asio::ip::tcp::acceptor Acceptor(mServer.IoCtx());
+    Acceptor.open(ListenEp.protocol(), ec);
     if (ec) {
-        beammp_errorf("Failed to open socket: {}", ec.message());
+        beammp_errorf("Failed to open TCP acceptor: {}", ec.message());
+        Application::GracefullyShutdown();
         return;
     }
-    // set IP_V6ONLY to false to allow both v4 and v6
-    boost::asio::ip::v6_only option(false);
-    Listener.set_option(option, ec);
+    Acceptor.set_option(socket_base::reuse_address(true), ec);
     if (ec) {
-        beammp_warnf("Failed to unset IP_V6ONLY on TCP, only IPv6 will work: {}", ec.message());
+        beammp_warnf("Failed to set reuse_address on TCP acceptor: {}", ec.message());
     }
+    if (ListenEp.address().is_v6()) {
+        // set IP_V6ONLY to false to allow both v4 and v6
+        boost::asio::ip::v6_only option(false);
+        Acceptor.set_option(option, ec);
+        if (ec) {
+            beammp_warnf("Failed to unset IP_V6ONLY on TCP, only IPv6 will work: {}", ec.message());
+        }
 #if defined(BEAMMP_FREEBSD)
-    beammp_warnf("WARNING: On FreeBSD, for IPv4 to work, you must run `sysctl net.inet6.ip6.v6only=0`!");
-    beammp_debugf("This is due to an annoying detail in the *BSDs: In the name of security, unsetting the IPV6_V6ONLY option does not work by default (but does not fail???), as it allows IPv4 mapped IPv6 like ::ffff:127.0.0.1, which they deem a security issue. For more information, see RFC 2553, section 3.7.");
+        beammp_warnf("WARNING: On FreeBSD, for IPv4 to work, you must run `sysctl net.inet6.ip6.v6only=0`!");
+        beammp_debugf("This is due to an annoying detail in the *BSDs: In the name of security, unsetting the IPV6_V6ONLY option does not work by default (but does not fail???), as it allows IPv4 mapped IPv6 like ::ffff:127.0.0.1, which they deem a security issue. For more information, see RFC 2553, section 3.7.");
 #endif
+    }
     socket_base::linger LingerOpt { };
     LingerOpt.enabled(false);
-    Listener.set_option(LingerOpt, ec);
+    Acceptor.set_option(LingerOpt, ec);
     if (ec) {
-        beammp_errorf("Failed to set up listening socket to not linger / reuse address. "
+        beammp_errorf("Failed to set up listening socket to not linger. "
                       "This may cause the socket to refuse to bind(). Error: {}",
             ec.message());
     }
-
-    boost::asio::ip::tcp::acceptor Acceptor(mServer.IoCtx(), ListenEp);
+    Acceptor.bind(ListenEp, ec);
+    if (ec) {
+        beammp_errorf("bind() failed on {}:{}: {}",
+            ListenEp.address().to_string(), static_cast<uint16_t>(ListenEp.port()), ec.message());
+        Application::GracefullyShutdown();
+        return;
+    }
     Acceptor.listen(socket_base::max_listen_connections, ec);
     if (ec) {
         beammp_errorf("listen() failed, which is needed for the server to operate. "
                       "Shutting down. Error: {}",
             ec.message());
         Application::GracefullyShutdown();
+        return;
     }
     Application::SetSubsystemStatus("TCPNetwork", Application::Status::Good);
     beammp_infof("Listening on {0} port {1}", ListenEp.address().to_string(), static_cast<uint16_t>(ListenEp.port()));
@@ -492,6 +505,11 @@ void TNetwork::TCPServerMain() {
             if (ec) {
                 beammp_errorf("Failed to accept() new client: {}", ec.message());
                 continue;
+            }
+            boost::system::error_code nodelayEc;
+            ClientSocket.set_option(boost::asio::ip::tcp::no_delay(true), nodelayEc);
+            if (nodelayEc) {
+                beammp_debugf("Failed to set TCP_NODELAY on accepted socket: {}", nodelayEc.message());
             }
             boost::asio::ip::tcp::endpoint ClientEp = ClientSocket.remote_endpoint(ec);
             if (ec) {
