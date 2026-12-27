@@ -1,0 +1,4 @@
+#pragma once
+
+#define SERVER_RELEASE_TAG "@SERVER_RELEASE_TAG@"
+#define FORK_PROTOCOL_VERSION "fork-1"

@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -28,6 +29,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "BinaryPosPacket.h"
 #include "BoostAliases.h"
 #include "Common.h"
 #include "Compat.h"
@@ -64,6 +66,7 @@ public:
     bool SetCarMeta(int Ident, const TVehicleMeta& Meta);
     std::optional<TVehicleMeta> GetCarMeta(int Ident);
     void SetCarPosition(int Ident, const std::string& Data);
+    void SetCarPositionBinary(int Ident, const BinaryPosPacket& Data);
     bool AcceptPositionSeq(int Ident, uint32_t Seq, bool ForceAccept = false);
     TVehicleDataLockPair GetAllCars();
     void SetName(const std::string& Name) { mName = Name; }
@@ -96,19 +99,25 @@ public:
     [[nodiscard]] int GetID() const { return mID; }
     [[nodiscard]] uint16_t GetSelfPing() const { return mSelfPing; }
     [[nodiscard]] int GetUnicycleID() const { return mUnicycleID; }
-    [[nodiscard]] bool IsUDPConnected() const { return mIsUDPConnected; }
-    [[nodiscard]] bool IsSynced() const { return mIsSynced; }
-    [[nodiscard]] bool IsSyncing() const { return mIsSyncing; }
+    static constexpr size_t MAX_MISSED_PACKET_QUEUE = 512;
+
+    [[nodiscard]] bool IsAuthenticated() const { return mIsAuthenticated.load(std::memory_order_acquire); }
+    void SetAuthenticated(bool Authenticated) { mIsAuthenticated.store(Authenticated, std::memory_order_release); }
+    [[nodiscard]] bool IsUDPConnected() const { return mIsUDPConnected.load(std::memory_order_acquire); }
+    [[nodiscard]] bool IsSynced() const { return mIsSynced.load(std::memory_order_acquire); }
+    [[nodiscard]] bool IsSyncing() const { return mIsSyncing.load(std::memory_order_acquire); }
     [[nodiscard]] bool IsGuest() const { return mIsGuest; }
     void SetIsGuest(bool NewIsGuest) { mIsGuest = NewIsGuest; }
-    void SetIsSynced(bool NewIsSynced) { mIsSynced = NewIsSynced; }
-    void SetIsSyncing(bool NewIsSyncing) { mIsSyncing = NewIsSyncing; }
+    void SetIsSynced(bool NewIsSynced);
+    void SetIsSyncing(bool NewIsSyncing);
     void EnqueuePacket(const std::vector<uint8_t>& Packet);
+    void NotifyMissedPacketQueue();
     [[nodiscard]] std::queue<std::vector<uint8_t>>& MissedPacketQueue() { return mPacketsSync; }
     [[nodiscard]] const std::queue<std::vector<uint8_t>>& MissedPacketQueue() const { return mPacketsSync; }
-    [[nodiscard]] size_t MissedPacketQueueSize() const { return mPacketsSync.size(); }
+    [[nodiscard]] size_t MissedPacketQueueSize() const;
     [[nodiscard]] std::mutex& MissedPacketQueueMutex() const { return mMissedPacketsMutex; }
-    void SetIsUDPConnected(bool NewIsConnected) { mIsUDPConnected = NewIsConnected; }
+    [[nodiscard]] std::condition_variable& MissedPacketQueueCV() const { return mMissedPacketsCv; }
+    void SetIsUDPConnected(bool NewIsConnected) { mIsUDPConnected.store(NewIsConnected, std::memory_order_release); }
     [[nodiscard]] TServer& Server() const;
     void UpdatePingTime();
     int SecondsSinceLastPing();
@@ -125,17 +134,21 @@ private:
     void InsertVehicle(int ID, const std::string& Data);
 
     TServer& mServer;
-    bool mIsUDPConnected = false;
-    bool mIsSynced = false;
-    bool mIsSyncing = false;
+    std::atomic<bool> mIsAuthenticated { false };
+    std::atomic<bool> mIsUDPConnected { false };
+    std::atomic<bool> mIsSynced { false };
+    std::atomic<bool> mIsSyncing { false };
     mutable std::mutex mMissedPacketsMutex;
+    mutable std::condition_variable mMissedPacketsCv;
     std::queue<std::vector<uint8_t>> mPacketsSync;
+    std::atomic<size_t> mDroppedQueuedPackets { 0 };
     std::unordered_map<std::string, std::string> mIdentifiers;
     bool mIsGuest = false;
     mutable std::mutex mVehicleDataMutex;
     mutable std::mutex mVehiclePositionMutex;
     TSetOfVehicleData mVehicleData;
     SparseArray<std::string> mVehiclePosition;
+    SparseArray<BinaryPosPacket> mVehicleBinaryPosition;
     std::unordered_map<int, uint32_t> mVehicleLastSeq;
     std::string mName = "Unknown Client";
     // Once disconnect starts, this client is terminal and its socket must be treated as dead.
