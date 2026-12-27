@@ -77,7 +77,6 @@ local defaultSettings = {
 	
 	enablePosSmoother = false, -- legacy experimental (replaced by adaptive jitter buffer)
 	positionSyncHz = 60,       -- outbound position send rate (20..100 Hz)
-	useBinaryPos = true,       -- compact 84-byte binary 'Zb' UDP packets with inline inputs/lights
 
 	-- unicycle configurations
 	unicycleConfigs = getUnicycleConfigs(), unicycleAutoSave = true,

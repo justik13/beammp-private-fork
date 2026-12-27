@@ -181,18 +181,27 @@ local sentPacketSize = 0
 local receivedPacketSize = 0
 
 local function avgData(data)
+	local len = im.GetLengthArrayFloat(data)
+	if len <= 0 then return 0, 0 end
 	local sum, max = 0, 0
-	
-	for i=0, im.GetLengthArrayFloat(data) do
+
+	for i = 0, len - 1 do
 		sum = sum + data[i]
 		if data[i] > max then max = data[i] end
 	end
-	return sum/im.GetLengthArrayFloat(data), max
+	return sum / len, max
 end
 
-local function drawPlotWithAvg(format, data, offset, lastVal)
-	local avgSent, maxSent = avgData(data)
-	im.PlotLines1(string.format(format, lastVal), data, im.GetLengthArrayFloat(data), offset, string.format("avg %.2f, max %i", avgSent or 0, maxSent or 0), 0.0, maxSent, im.ImVec2(0,80))
+local function drawPlotWithAvg(format, data, offset, lastVal, scale)
+	scale = scale or 1.0
+	local avgVal, maxVal = avgData(data)
+	local overlay
+	if scale ~= 1.0 then
+		overlay = string.format("avg %.2f, max %.2f", (avgVal or 0) * scale, (maxVal or 0) * scale)
+	else
+		overlay = string.format("avg %.2f, max %i", avgVal or 0, maxVal or 0)
+	end
+	im.PlotLines1(string.format(format, lastVal * scale), data, im.GetLengthArrayFloat(data), offset, overlay, 0.0, maxVal, im.ImVec2(0,80))
 end
 
 local function drawNetworkPerf()
@@ -203,7 +212,7 @@ local function drawNetworkPerf()
 
 
 		-- Tip: If your float aren't contiguous but part of a structure, you can pass a pointer to your first float and the sizeof() of your structure in the Stride parameter.
-		if refresh_time == 0.0 then var.refresh_time = im.GetTime() end
+		if var.refresh_time == 0.0 then var.refresh_time = im.GetTime() end
 
 
 		if var.refresh_time < im.GetTime() then
@@ -224,10 +233,10 @@ local function drawNetworkPerf()
 
 
 		drawPlotWithAvg("Sent packets: %i/s", var.sentCount, var.values_offset, var.sentCount[var.last_offset])
-		drawPlotWithAvg("Sent bytes: %.2f KB/s", var.sentSize, var.values_offset, var.sentSize[var.last_offset]/1000.0)
+		drawPlotWithAvg("Sent bytes: %.2f KB/s", var.sentSize, var.values_offset, var.sentSize[var.last_offset], 1.0 / 1000.0)
 
 		drawPlotWithAvg("Received packets: %i/s", var.receivedCount, var.values_offset, var.receivedCount[var.last_offset])
-		drawPlotWithAvg("Received bytes: %.2f KB/s", var.receivedSize, var.values_offset, var.receivedSize[var.last_offset]/1000.0)
+		drawPlotWithAvg("Received bytes: %.2f KB/s", var.receivedSize, var.values_offset, var.receivedSize[var.last_offset], 1.0 / 1000.0)
 
 		if positionGE and positionGE.getClockStats then
 			local cs = positionGE.getClockStats()

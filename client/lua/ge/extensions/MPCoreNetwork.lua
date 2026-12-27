@@ -26,6 +26,20 @@ local isConnecting = false
 local socketPartialData
 local launcherVersion = "" -- used only for the server list
 local modVersion = "4.23.2" -- the mod version
+local MAX_OUTBOX_BYTES = 4 * 1024 * 1024
+local outbox = {}
+local outboxHead = 1
+local outboxTail = 0
+local outboxBytes = 0
+local recvState = {
+	-- 'ready': ready to receive a new packet, data is contained within `data` if any
+	-- 'partial_header': `data` contains 1-3 header bytes, we're missing `missing` bytes
+	-- 'partial': `data` contains partial body data, we're missing `missing` bytes
+	-- 'error': erroneous state
+	state = 'ready',
+	data = "",
+	missing = 0,
+}
 -- server
 
 local serverList -- server list JSON
@@ -69,9 +83,91 @@ local autoJoinDelay = 0
 -- VV============= LAUNCHER RELATED =============VV
 
 
+local function clearOutbox()
+	outbox = {}
+	outboxHead = 1
+	outboxTail = 0
+	outboxBytes = 0
+end
+
+local function resetRecvState()
+	recvState = { state = 'ready', data = "", missing = 0 }
+end
+
+local function enqueueOutbox(chunk)
+	if not chunk or #chunk == 0 then return true end
+	if outboxBytes + #chunk > MAX_OUTBOX_BYTES then
+		log('E', 'send', 'Outbox exceeded ' .. tostring(MAX_OUTBOX_BYTES) .. ' bytes; disconnecting launcher socket')
+		return false
+	end
+	outboxTail = outboxTail + 1
+	outbox[outboxTail] = chunk
+	outboxBytes = outboxBytes + #chunk
+	return true
+end
+
+local function handleConnectionClosed(notifyLost)
+	local wasConnected = launcherConnected
+	if TCPLauncherSocket ~= nop then
+		TCPLauncherSocket:close()
+		TCPLauncherSocket = nop
+	end
+	launcherConnected = false
+	isConnecting = false
+	isMpSession = false
+	isGoingMpSession = false
+	status = ""
+	loadMods = false
+	socketPartialData = nil
+	pendingAutoJoin = nil
+	clearOutbox()
+	resetRecvState()
+	if notifyLost and wasConnected then
+		guihooks.trigger('onBeamMPLauncherConnectionLost')
+		authResult = {}
+		guihooks.trigger("onBeamMPAuthReceived", authResult)
+		loggedIn = false
+	end
+end
+
+local function flushOutbox()
+	local justConnected = false
+	while outboxHead <= outboxTail do
+		if TCPLauncherSocket == nop then return 'closed', 'closed' end
+		local chunk = outbox[outboxHead]
+		local bytes, err, index = TCPLauncherSocket:send(chunk)
+		if err then
+			if err == 'timeout' then
+				local sent = index or 0
+				if sent > 0 then
+					outbox[outboxHead] = string.sub(chunk, sent + 1)
+					outboxBytes = outboxBytes - sent
+				end
+				return 'timeout', nil
+			elseif err == 'Socket is not connected' then
+				return 'not_connected', nil
+			end
+			return 'error', err
+		end
+		outbox[outboxHead] = nil
+		outboxHead = outboxHead + 1
+		outboxBytes = outboxBytes - #chunk
+		if not launcherConnected then
+			launcherConnected = true
+			isConnecting = false
+			justConnected = true
+		end
+	end
+	clearOutbox()
+	if justConnected then
+		onLauncherConnected()
+	end
+	return 'ok', nil
+end
+
 --- Sends data through a TCP socket
 -- @param s string containing the data to send to the launcher
-local function send(data) -- TODO if timed out after retry, breaking the loop can offset the header and break the connection; consider buffering data and retrying next frame
+local function send(data)
 	if TCPLauncherSocket == nop then return end
 
 	headerBuf[0] = #data
@@ -79,50 +175,57 @@ local function send(data) -- TODO if timed out after retry, breaking the loop ca
 	sendStringBuff:reset():put(header,data)
 	local packet = sendStringBuff:tostring()
 
-	local retries = 1
-
-	local bytes, error, index = TCPLauncherSocket:send(packet)
-
-	if error == 'timeout' then
-		while (retries > 0 and error) do
-			isConnecting = false
-			log('E', 'sendData', 'Socket error: '..error)
-			if error == "timeout" then
-				log('W', 'sendData', 'Stopped at index: '..index..' while trying to send '..#packet..' bytes of data. retries:' .. retries)
-				packet = string.sub(packet, index + 1)
-
-				bytes, error, index = TCPLauncherSocket:send(packet)
+	if outboxHead <= outboxTail then
+		local statusFlush, flushErr = flushOutbox()
+		if statusFlush == 'timeout' then
+			if not enqueueOutbox(packet) then
+				handleConnectionClosed(true)
 			end
-			retries = retries - 1
+			return
+		elseif statusFlush == 'not_connected' then
+			return
+		elseif statusFlush ~= 'ok' then
+			log('E', 'send', 'Socket flush error: ' .. tostring(flushErr))
+			if flushErr == "closed" and launcherConnected then
+				log('W', 'send', 'Lost launcher connection!')
+			end
+			handleConnectionClosed(flushErr == "closed")
+			return
 		end
 	end
+
+	local bytes, error, index = TCPLauncherSocket:send(packet)
 
 	if error then
 		if error == "Socket is not connected" then
 			-- tcp handshake still in progress; keep isConnecting=true and let onUpdate retry
 			return
 		end
-		isConnecting = false
-		log('E', 'send', 'Socket error: '..error)
+		if error == "timeout" then
+			local sent = index or 0
+			local tail = string.sub(packet, sent + 1)
+			log('W', 'send', 'Partial send, stopped at index: '..tostring(index)..' while trying to send '..#packet..' bytes; queuing '..#tail..' bytes')
+			if not enqueueOutbox(tail) then
+				handleConnectionClosed(true)
+			end
+			return
+		end
+		log('E', 'send', 'Socket error: '..tostring(error))
 		if error == "closed" and launcherConnected then
 			log('W', 'send', 'Lost launcher connection!')
-			if launcherConnected then guihooks.trigger('onBeamMPLauncherConnectionLost') end
-			launcherConnected = false
-			TCPLauncherSocket = nop
-			authResult = {}
-			guihooks.trigger("onBeamMPAuthReceived", authResult)
-			loggedIn = false
+			handleConnectionClosed(true)
 		elseif error == "closed" then
 			-- socket died before we finished connecting, force new socket next attempt
-			TCPLauncherSocket = nop
+			handleConnectionClosed(false)
 		else
-			log('E', 'send', 'Stopped at index: '..index..' while trying to send '..#data..' bytes of data.')
+			log('E', 'send', 'Stopped at index: '..tostring(index)..' while trying to send '..#data..' bytes of data.')
+			handleConnectionClosed(true)
 		end
 	else
 		if not launcherConnected then launcherConnected = true isConnecting = false onLauncherConnected() end
 
 		if not settings.getValue("showDebugOutput") then return end
-		log('M', 'send', 'Sending Data ('..bytes..'): '..data)
+		log('M', 'send', 'Sending Data ('..tostring(bytes)..'): '..tostring(data))
 	end
 end
 
@@ -135,6 +238,8 @@ local function connectToLauncher(silent)
 	if not silent then log('W', 'connectToLauncher', "connectToLauncher called! Current connection status: "..tostring(launcherConnected)) end
 	if not launcherConnected then
 		if TCPLauncherSocket == nop then
+			clearOutbox()
+			resetRecvState()
 			TCPLauncherSocket = socket.tcp()
 			TCPLauncherSocket:setoption("keepalive", true) -- keepalive to avoid connection closing too quickly
 			TCPLauncherSocket:settimeout(0) -- set timeout to 0 to avoid freezing
@@ -153,13 +258,12 @@ end
 -- @return nil
 local function disconnectLauncher(reconnect) 
 	log('W', 'disconnectLauncher', 'Launcher disconnect called! reconnect: '..tostring(reconnect))
-	if launcherConnected then
+	if launcherConnected or TCPLauncherSocket ~= nop then
 		log('W', 'disconnectLauncher', "Disconnecting from launcher")
-		TCPLauncherSocket:close()
-		launcherConnected = false
-		isGoingMpSession = false
-		socketPartialData = nil
-		pendingAutoJoin = nil
+		handleConnectionClosed(false)
+	else
+		resetRecvState()
+		clearOutbox()
 	end
 	if reconnect then connectToLauncher() end
 end
@@ -564,16 +668,6 @@ local HandleNetwork = {
 	['I'] = function(params) log('I', 'HandleNetwork', 'Received server info: '..params) guihooks.trigger('onBeamMPServerInfo', params) end,
 }
 
-local recvState = {
-	-- 'ready': ready to receive a new packet, data is contained within `data` if any
-	-- 'partial': `partialData` contains data, we're missing `missing` bytes
-	-- 'error': errorneous state
-	state = 'ready',
-	data = "",
-	missing = 0,
-}
-
-
 --- onUpdate is a game eventloop function. It is called each frame by the game engine.
 -- This is the main processing thread of BeamMP in the game
 -- @param dt float
@@ -587,10 +681,19 @@ local function onUpdate(dt)
 	--====================================================== DATA RECEIVE ======================================================
 	if launcherConnected then
 		if TCPLauncherSocket ~= nop then
-			while(true) do
+			if outboxHead <= outboxTail then
+				local statusFlush, flushErr = flushOutbox()
+				if statusFlush == 'error' then
+					log('E', 'onUpdate', 'Socket flush error: ' .. tostring(flushErr))
+					handleConnectionClosed(true)
+					return
+				end
+			end
+			while TCPLauncherSocket ~= nop and launcherConnected do
 				recvState = MPNetworkHelpers.receive(TCPLauncherSocket, recvState)
 				if recvState.state == 'error' then
-					-- error! :(
+					log('E', 'onUpdate', 'Receive error, disconnecting launcher socket')
+					handleConnectionClosed(true)
 					break
 				end
 				if recvState.state ~= 'ready' then

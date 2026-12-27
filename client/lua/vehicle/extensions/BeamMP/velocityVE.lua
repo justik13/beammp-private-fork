@@ -327,7 +327,7 @@ local function addAngularVelocity(x, y, z, pitchAV, rollAV, yawAV, onlyAngularVe
 		rvel:setScaled(-physicsFPS)
 		vel:setScaled(physicsFPS*velMulti)
 		obj:applyClusterLinearAngularAccel(refNode, vel, rvel)
-		if noCounterVelocity then return end -- used on spawn and reset to wait with the counter velocity for a bit so things like logs on the T-series don't slide off
+		if noCounterVelocity and noCounterVelocity ~= 0 then return end -- used on spawn and reset to wait with the counter velocity for a bit so things like logs on the T-series don't slide off
 		addAngularForce(disconnectedNodes, -x, -y, -z, -pitchAV, -rollAV, -yawAV, true)
 	end
 end

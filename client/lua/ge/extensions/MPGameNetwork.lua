@@ -24,6 +24,43 @@ local launcherConnected = false
 local isConnecting = false
 local socketPartialData
 local connectRetryTimer = 0
+local MAX_OUTBOX_BYTES = 4 * 1024 * 1024
+local outbox = {}
+local outboxHead = 1
+local outboxTail = 0
+local outboxBytes = 0
+local recvState = {
+	-- 'ready': ready to receive a new packet, data is contained within `data` if any
+	-- 'partial_header': `data` contains 1-3 header bytes, we're missing `missing` bytes
+	-- 'partial': `data` contains partial body data, we're missing `missing` bytes
+	-- 'error': erroneous state
+	state = 'ready',
+	data = "",
+	missing = 0,
+}
+
+local function clearOutbox()
+	outbox = {}
+	outboxHead = 1
+	outboxTail = 0
+	outboxBytes = 0
+end
+
+local function resetRecvState()
+	recvState = { state = 'ready', data = "", missing = 0 }
+end
+
+local function enqueueOutbox(chunk)
+	if not chunk or #chunk == 0 then return true end
+	if outboxBytes + #chunk > MAX_OUTBOX_BYTES then
+		log('E', 'sendData', 'Outbox exceeded ' .. tostring(MAX_OUTBOX_BYTES) .. ' bytes; disconnecting game socket')
+		return false
+	end
+	outboxTail = outboxTail + 1
+	outbox[outboxTail] = chunk
+	outboxBytes = outboxBytes + #chunk
+	return true
+end
 
 --[[ Format
 	["eventname"] = table
@@ -46,6 +83,8 @@ local function connectToLauncher()
 		isConnecting = true
 		socketPartialData = nil
 		if not TCPLauncherSocket then
+			clearOutbox()
+			resetRecvState()
 			TCPLauncherSocket = socket.tcp()
 			TCPLauncherSocket:setoption("keepalive", true)
 			TCPLauncherSocket:settimeout(0) -- Set timeout to 0 to avoid freezing
@@ -69,13 +108,45 @@ local function disconnectLauncher()
 	isConnecting = false
 	socketPartialData = nil
 	connectRetryTimer = 0
+	clearOutbox()
+	resetRecvState()
 end
 
+local function flushOutbox()
+	while outboxHead <= outboxTail do
+		if not TCPLauncherSocket then return 'closed', 'closed' end
+		local chunk = outbox[outboxHead]
+		local bytes, err, index = TCPLauncherSocket:send(chunk)
+		if err then
+			if err == 'timeout' then
+				local sent = index or 0
+				if sent > 0 then
+					outbox[outboxHead] = string.sub(chunk, sent + 1)
+					outboxBytes = outboxBytes - sent
+				end
+				return 'timeout', nil
+			elseif err == 'Socket is not connected' then
+				return 'not_connected', nil
+			end
+			return 'error', err
+		end
+		outbox[outboxHead] = nil
+		outboxHead = outboxHead + 1
+		outboxBytes = outboxBytes - #chunk
+		if not launcherConnected then
+			launcherConnected = true
+			isConnecting = false
+		end
+		if MPDebug then MPDebug.packetSent(bytes) end
+	end
+	clearOutbox()
+	return 'ok', nil
+end
 
 --- Send given packet to the Server, over the Launcher.
 -- @tparam string s The packet to be sent to the Launcher/server.
 -- @usage MPGameNetwork.sendData(`<data>`)
-local function sendData(data) -- TODO if timed out after retry, breaking the loop can offset the header and break the connection; consider buffering data and retrying next frame
+local function sendData(data)
 	-- if not connected return
 	if not TCPLauncherSocket then return end
 	headerBuf[0] = #data
@@ -83,45 +154,53 @@ local function sendData(data) -- TODO if timed out after retry, breaking the loo
 	sendStringBuff:reset():put(header,data)
 	local packet = sendStringBuff:tostring()
 
-	local retries = 1
-
-	local bytes, error, index = TCPLauncherSocket:send(packet)
-
-	if error == 'timeout' then
-		while (retries > 0 and error) do
-			isConnecting = false
-			log('E', 'sendData', 'Socket error: '..error)
-			if error == "timeout" then
-				log('W', 'sendData', 'Stopped at index: '..index..' while trying to send '..#packet..' bytes of data. retries:' .. retries)
-				packet = string.sub(packet, index + 1)
-
-				bytes, error, index = TCPLauncherSocket:send(packet)
+	if outboxHead <= outboxTail then
+		local statusFlush, flushErr = flushOutbox()
+		if statusFlush == 'timeout' then
+			if not enqueueOutbox(packet) then
+				disconnectLauncher()
 			end
-			retries = retries - 1
+			return
+		elseif statusFlush == 'not_connected' then
+			return
+		elseif statusFlush ~= 'ok' then
+			log('E', 'sendData', 'Socket flush error: '..tostring(flushErr))
+			if flushErr == "closed" and launcherConnected then
+				log('W', 'sendData', 'Lost launcher connection!')
+			end
+			disconnectLauncher()
+			return
 		end
 	end
+
+	local bytes, error, index = TCPLauncherSocket:send(packet)
 
 	if error then
 		if error == "Socket is not connected" then
 			-- tcp handshake still in progress; keep isConnecting=true and let onUpdate retry
 			return
 		end
-		isConnecting = false
-		log('E', 'sendData', 'Socket error: '..error)
+		if error == "timeout" then
+			local sent = index or 0
+			local tail = string.sub(packet, sent + 1)
+			log('W', 'sendData', 'Partial send, stopped at index: '..tostring(index)..' while trying to send '..#packet..' bytes; queuing '..#tail..' bytes')
+			if not enqueueOutbox(tail) then
+				disconnectLauncher()
+			end
+			return
+		end
+		log('E', 'sendData', 'Socket error: '..tostring(error))
 		if error == "closed" and launcherConnected then
 			log('W', 'sendData', 'Lost launcher connection!')
-			launcherConnected = false
-			TCPLauncherSocket = nil
-		elseif error == "closed" then
-			TCPLauncherSocket = nil
-		else
-			log('W', 'sendData', 'Stopped at index: '..index..' while trying to send '..#packet..' bytes of data.')
+		elseif error ~= "closed" then
+			log('W', 'sendData', 'Stopped at index: '..tostring(index)..' while trying to send '..#packet..' bytes of data.')
 		end
+		disconnectLauncher()
 		return
 	else
 		if not launcherConnected then launcherConnected = true isConnecting = false end
 		if settings.getValue("showDebugOutput") then
-			log('M', 'sendData', 'Sending Data ('..bytes..'): '..data)
+			log('M', 'sendData', 'Sending Data ('..tostring(bytes)..'): '..tostring(data))
 		end
 		if MPDebug then MPDebug.packetSent(bytes) end
 	end
@@ -222,6 +301,7 @@ end
 	end
 ]]
 local function spawnUiDialog(dialogInfo)
+	if type(dialogInfo) ~= "table" then return end
 	local buttons = next(dialogInfo.buttons or {}) and dialogInfo.buttons or {
 		{
 			label = "OK",
@@ -292,7 +372,7 @@ function TriggerServerEvent(name, data)
 	M.send(MPNetworkHelpers.generatePacketBuffer('E',name,data))
 end
 
---- Triggers an unreliable UDP server event (falls back to TCP if payload > 1300 bytes).
+--- Triggers an unreliable UDP server event (falls back to TCP if payload > 1200 bytes).
 -- @tparam string name - The name of the event
 -- @tparam string data - The data to be sent with the event
 -- @usage TriggerServerEventUnreliable(`<name>`, `<data>`)
@@ -452,19 +532,24 @@ local HandleNetwork = {
 	['K'] = function(params) quitMP(params) end, -- Player Kicked Event (new, contains reason)
 	['C'] = function(params) UI.chatMessage(params) end, -- Chat Message Event
 	['R'] = function(params) MPControllerGE.handle(params) end, -- Controller data
-	['n'] = function(params) local category, icon, message = params:match("([^:]+):?(.-):(.+)") UI.showNotification(message, category, icon) end, -- Custom UI notification
-	['D'] = function(params) spawnUiDialog(jsonDecode(params)) end, -- Custom UI Dialog
+	['n'] = function(params)
+		local category, icon, message = params:match("([^:]+):?(.-):(.+)")
+		if message then
+			UI.showNotification(message, category, icon)
+		else
+			log('W', 'MPGameNetwork', 'Malformed notification packet: ' .. tostring(params))
+		end
+	end, -- Custom UI notification
+	['D'] = function(params)
+		local dialogInfo = jsonDecode(params)
+		if type(dialogInfo) == "table" then
+			spawnUiDialog(dialogInfo)
+		else
+			log('W', 'MPGameNetwork', 'Malformed UI dialog packet: ' .. tostring(params))
+		end
+	end, -- Custom UI Dialog
 }
 
-
-local recvState = {
-	-- 'ready': ready to receive a new packet, data is contained within `data` if any
-	-- 'partial': `partialData` contains data, we're missing `missing` bytes
-	-- 'error': errorneous state
-	state = 'ready',
-	data = "",
-	missing = 0,
-}
 
 --- Tries to receive data from the Launcher every tick from the gameengine and handles the launcher <-> game heartbeat.
 -- @tparam integer dt delta time
@@ -472,11 +557,20 @@ local recvState = {
 local function onUpdate(dt)
 	--====================================================== DATA RECEIVE ======================================================
 	if launcherConnected then
-		if TCPLauncherSocket ~= nop then
-			while(true) do
+		if TCPLauncherSocket then
+			if outboxHead <= outboxTail then
+				local statusFlush, flushErr = flushOutbox()
+				if statusFlush == 'error' then
+					log('E', 'onUpdate', 'Socket flush error: ' .. tostring(flushErr))
+					disconnectLauncher()
+					return
+				end
+			end
+			while TCPLauncherSocket and launcherConnected do
 				recvState = MPNetworkHelpers.receive(TCPLauncherSocket, recvState)
 				if recvState.state == 'error' then
-					-- error! :(
+					log('E', 'onUpdate', 'Receive error, disconnecting game socket')
+					disconnectLauncher()
 					break
 				end
 				if recvState.state ~= 'ready' then
@@ -536,7 +630,8 @@ detectGlobalWrites() -- reenable global write notifications
 
 local simTimeAuthority_set = simTimeAuthority.set
 simTimeAuthority.set = function(...)
-	if debug.getinfo(2, "Sl").source ~= "lua/ge/extensions/core/quickAccess.lua" or not MPCoreNetwork.isMPSession() then
+	local info = debug.getinfo(2, "Sl")
+	if (not info or info.source ~= "lua/ge/extensions/core/quickAccess.lua") or not MPCoreNetwork.isMPSession() then
 		simTimeAuthority_set(...)
 	end
 end

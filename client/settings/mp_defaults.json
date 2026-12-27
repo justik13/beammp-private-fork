@@ -47,6 +47,5 @@
   "playerlistLeftclick"         : [ "cloud", 0 ],
   "useUiAppRedesign"            : [ "cloud", false ],
   "refreshIngame"               : [ "local", false ],
-  "positionSyncHz"              : [ "local", 60 ],
-  "useBinaryPos"                : [ "local", true ]
+  "positionSyncHz"              : [ "local", 60 ]
 }
