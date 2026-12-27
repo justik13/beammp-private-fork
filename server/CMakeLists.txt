@@ -87,10 +87,10 @@ set(PRJ_SOURCES
 
 find_package(Lua REQUIRED)
 
-set(SERVER_RELEASE_TAG "v1.0.3" CACHE STRING "Embedded server release tag")
+set(SERVER_RELEASE_TAG "v1.1.0" CACHE STRING "Embedded server release tag")
 string(REGEX REPLACE "^\"|\"$" "" SERVER_RELEASE_TAG "${SERVER_RELEASE_TAG}")
 if (SERVER_RELEASE_TAG STREQUAL "")
-    set(SERVER_RELEASE_TAG "v1.0.3")
+    set(SERVER_RELEASE_TAG "v1.1.0")
 endif()
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseTag.h.in"
@@ -121,6 +121,7 @@ set(PRJ_LIBRARIES
     libzip::zip
     OpenSSL::SSL OpenSSL::Crypto
     CURL::libcurl
+    ZLIB::ZLIB
     ${LUA_LIBRARIES}
 )
 
@@ -134,6 +135,7 @@ find_package(libzip CONFIG REQUIRED)
 find_package(RapidJSON CONFIG REQUIRED)
 find_package(sol2 CONFIG REQUIRED)
 find_package(CURL CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
 add_subdirectory("deps/toml11")
 
 include_directories(include)

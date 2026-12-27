@@ -21,6 +21,8 @@
 #include "Env.h"
 #include "TConsole.h"
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <fmt/core.h>
@@ -29,6 +31,7 @@
 #include <map>
 #include <regex>
 #include <sstream>
+#include <system_error>
 #include <thread>
 
 #include "TLuaResult.h"
@@ -45,19 +48,18 @@ void Application::RegisterShutdownHandler(const TShutdownHandler& Handler) {
 
 void Application::GracefullyShutdown() {
     SetShutdown(true);
-    static bool AlreadyShuttingDown = false;
-    static uint8_t ShutdownAttempts = 0;
-    if (AlreadyShuttingDown) {
-        ++ShutdownAttempts;
+    static std::atomic<bool> AlreadyShuttingDown { false };
+    static std::atomic<uint8_t> ShutdownAttempts { 0 };
+    bool expected = false;
+    if (!AlreadyShuttingDown.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        const uint8_t attempts = ShutdownAttempts.fetch_add(1, std::memory_order_relaxed) + 1;
         // hard shutdown at 2 additional tries
-        if (ShutdownAttempts == 2) {
+        if (attempts >= 2) {
             beammp_info("hard shutdown forced by multiple shutdown requests");
             std::exit(0);
         }
         beammp_info("already shutting down!");
         return;
-    } else {
-        AlreadyShuttingDown = true;
     }
     beammp_trace("waiting for lock release");
     std::unique_lock Lock(mShutdownHandlersMutex);
@@ -74,12 +76,21 @@ std::string Application::ServerVersionString() {
 }
 
 std::array<uint8_t, 3> Application::VersionStrToInts(const std::string& str) {
-    std::array<uint8_t, 3> Version;
+    std::array<uint8_t, 3> Version {};
     std::stringstream ss(str);
     for (uint8_t& i : Version) {
         std::string Part;
-        std::getline(ss, Part, '.');
-        std::from_chars(&*Part.begin(), &*Part.begin() + Part.size(), i);
+        if (!std::getline(ss, Part, '.') || Part.empty()) {
+            break;
+        }
+        uint8_t Parsed = 0;
+        const char* Begin = Part.data();
+        const char* End = Begin + Part.size();
+        const auto [Ptr, Ec] = std::from_chars(Begin, End, Parsed);
+        if (Ec != std::errc {} || Ptr != End) {
+            break;
+        }
+        i = Parsed;
     }
     return Version;
 }
@@ -99,6 +110,31 @@ TEST_CASE("Application::VersionStrToInts") {
     CHECK(v[0] == 100);
     CHECK(v[1] == 200);
     CHECK(v[2] == 255);
+
+    v = Application::VersionStrToInts("");
+    CHECK(v == std::array<uint8_t, 3> { 0, 0, 0 });
+
+    v = Application::VersionStrToInts("abc.def.ghi");
+    CHECK(v == std::array<uint8_t, 3> { 0, 0, 0 });
+
+    v = Application::VersionStrToInts("1..3");
+    CHECK(v == std::array<uint8_t, 3> { 1, 0, 0 });
+
+    v = Application::VersionStrToInts("1.2");
+    CHECK(v == std::array<uint8_t, 3> { 1, 2, 0 });
+
+    v = Application::VersionStrToInts("999.1.1");
+    CHECK(v == std::array<uint8_t, 3> { 0, 0, 0 });
+}
+
+TEST_CASE("InvalidDataError is catchable as std::exception") {
+    bool caught = false;
+    try {
+        throw InvalidDataError {};
+    } catch (const std::exception& e) {
+        caught = (e.what() != nullptr && std::string(e.what()) == "Invalid data");
+    }
+    CHECK(caught);
 }
 
 bool Application::IsOutdated(const Version& Current, const Version& Newest) {
@@ -347,7 +383,9 @@ void SplitString(const std::string& str, const char delim, std::vector<std::stri
 }
 
 std::string LowerString(std::string str) {
-    std::ranges::transform(str, str.begin(), ::tolower);
+    std::ranges::transform(str, str.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
     return str;
 }
 

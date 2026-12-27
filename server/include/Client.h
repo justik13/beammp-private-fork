@@ -74,9 +74,9 @@ public:
     void SetIdentifier(const std::string& key, const std::string& value) { mIdentifiers[key] = value; }
     nlohmann::json GetCarData(int Ident);
     std::string GetCarPositionRaw(int Ident);
-    void SetUDPAddr(const ip::udp::endpoint& Addr) { mUDPAddress = Addr; }
+    void SetUDPAddr(const ip::udp::endpoint& Addr);
     void SetTCPSock(ip::tcp::socket&& CSock) { mSocket = std::move(CSock); }
-    // Returns true only for the thread that actually performs socket shutdown/close.
+    // Returns true only for the thread that actually performs socket shutdown.
     [[nodiscard]] bool Disconnect(std::string_view Reason);
     bool IsDisconnected() const {
         return mDisconnectState.load(std::memory_order_acquire) != EDisconnectState::Connected;
@@ -84,22 +84,24 @@ public:
     // locks
     void DeleteCar(int Ident);
     [[nodiscard]] const std::unordered_map<std::string, std::string>& GetIdentifiers() const { return mIdentifiers; }
-    [[nodiscard]] const ip::udp::endpoint& GetUDPAddr() const { return mUDPAddress; }
-    [[nodiscard]] ip::udp::endpoint& GetUDPAddr() { return mUDPAddress; }
+    [[nodiscard]] ip::udp::endpoint GetUDPAddr() const;
     [[nodiscard]] ip::tcp::socket& GetTCPSock() { return mSocket; }
     [[nodiscard]] const ip::tcp::socket& GetTCPSock() const { return mSocket; }
+    [[nodiscard]] std::mutex& TCPSendMutex() const { return mTCPSendMutex; }
     [[nodiscard]] std::string GetRoles() const { return mRole; }
     [[nodiscard]] std::string GetName() const { return mName; }
-    void SetUnicycleID(int ID) { mUnicycleID = ID; }
-    void SetID(int ID) { mID = ID; }
-    void SetSelfPing(uint16_t ping ) { mSelfPing = ping; }
+    void SetUnicycleID(int ID) { mUnicycleID.store(ID, std::memory_order_release); }
+    void SetID(int ID) { mID.store(ID, std::memory_order_release); }
+    void SetSelfPing(uint16_t ping) { mSelfPing.store(ping, std::memory_order_relaxed); }
     [[nodiscard]] int GetOpenCarID() const;
     [[nodiscard]] int GetCarCount() const;
+    [[nodiscard]] bool HasCar(int Ident) const;
     void ClearCars();
-    [[nodiscard]] int GetID() const { return mID; }
-    [[nodiscard]] uint16_t GetSelfPing() const { return mSelfPing; }
-    [[nodiscard]] int GetUnicycleID() const { return mUnicycleID; }
+    [[nodiscard]] int GetID() const { return mID.load(std::memory_order_acquire); }
+    [[nodiscard]] uint16_t GetSelfPing() const { return mSelfPing.load(std::memory_order_relaxed); }
+    [[nodiscard]] int GetUnicycleID() const { return mUnicycleID.load(std::memory_order_acquire); }
     static constexpr size_t MAX_MISSED_PACKET_QUEUE = 512;
+    static constexpr size_t MAX_TRACKED_VEHICLE_POSITIONS = 64;
 
     [[nodiscard]] bool IsAuthenticated() const { return mIsAuthenticated.load(std::memory_order_acquire); }
     void SetAuthenticated(bool Authenticated) { mIsAuthenticated.store(Authenticated, std::memory_order_release); }
@@ -121,8 +123,8 @@ public:
     [[nodiscard]] TServer& Server() const;
     void UpdatePingTime();
     int SecondsSinceLastPing();
-    void SetMagic(std::vector<uint8_t> magic) { mMagic = std::move(magic); }
-    [[nodiscard]] const std::vector<uint8_t>& GetMagic() const { return mMagic; }
+    void SetMagic(std::vector<uint8_t> magic);
+    [[nodiscard]] std::vector<uint8_t> GetMagic() const;
 
 private:
     enum class EDisconnectState {
@@ -153,14 +155,16 @@ private:
     std::string mName = "Unknown Client";
     // Once disconnect starts, this client is terminal and its socket must be treated as dead.
     std::atomic<EDisconnectState> mDisconnectState { EDisconnectState::Connected };
+    mutable std::mutex mTCPSendMutex;
+    mutable std::mutex mUDPMetaMutex;
     ip::tcp::socket mSocket;
     ip::udp::endpoint mUDPAddress {};
-    int mUnicycleID = -1;
+    std::atomic<int> mUnicycleID { -1 };
     std::string mRole;
     std::string mDID;
-    int mID = -1;
-    uint16_t mSelfPing = 0;
-    std::chrono::time_point<std::chrono::high_resolution_clock> mLastPingTime = std::chrono::high_resolution_clock::now();
+    std::atomic<int> mID { -1 };
+    std::atomic<uint16_t> mSelfPing { 0 };
+    std::atomic<int64_t> mLastPingTime { 0 };
     std::vector<uint8_t> mMagic;
 };
 

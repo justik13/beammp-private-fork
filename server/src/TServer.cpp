@@ -27,6 +27,7 @@
 #include <TLuaPlugin.h>
 #include <algorithm>
 #include <any>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <sstream>
@@ -40,15 +41,45 @@
 
 #include "Json.h"
 
+static bool IsFiniteBinaryPosPacket(const BinaryPosPacket& pkt) {
+    if (!std::isfinite(pkt.sendMs)) {
+        return false;
+    }
+    for (float v : pkt.pos) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
+    }
+    for (float v : pkt.vel) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
+    }
+    for (float v : pkt.rot) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
+    }
+    for (float v : pkt.rvel) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static std::optional<std::pair<int, int>> GetPidVid(const std::string& str) {
     auto IDSep = str.find('-');
+    if (IDSep == std::string::npos || IDSep == 0 || IDSep + 1 >= str.size()) {
+        return std::nullopt;
+    }
     std::string pid = str.substr(0, IDSep);
     std::string vid = str.substr(IDSep + 1);
 
     if (pid.find_first_not_of("0123456789") == std::string::npos && vid.find_first_not_of("0123456789") == std::string::npos) {
         try {
-            int PID = stoi(pid);
-            int VID = stoi(vid);
+            int PID = std::stoi(pid);
+            int VID = std::stoi(vid);
             return { { PID, VID } };
         } catch (const std::exception&) {
             return std::nullopt;
@@ -99,6 +130,10 @@ TEST_CASE("GetPidVid") {
     }
     SUBCASE("Empty string") {
         const auto MaybePidVid = GetPidVid("");
+        CHECK(!MaybePidVid);
+    }
+    SUBCASE("Missing separator") {
+        const auto MaybePidVid = GetPidVid("12345");
         CHECK(!MaybePidVid);
     }
     SUBCASE("Invalid separator") {
@@ -166,7 +201,7 @@ size_t TServer::ClientCount() const {
 
 void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uint8_t>&& Packet, TPPSMonitor& PPSMonitor, TNetwork& Network, bool udp) {
     constexpr std::string_view ABG = "ABG:";
-    if (Packet.size() >= ABG.size() && std::equal(Packet.begin(), Packet.begin() + ABG.size(), ABG.begin(), ABG.end())) {
+    if (udp && Packet.size() >= ABG.size() && std::equal(Packet.begin(), Packet.begin() + ABG.size(), ABG.begin(), ABG.end())) {
         Packet.erase(Packet.begin(), Packet.begin() + ABG.size());
         try {
             Packet = DeComp(Packet);
@@ -198,6 +233,9 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
 
     // V to Y
     if (Code <= 89 && Code >= 86) {
+        if (Packet.size() < 3) {
+            return;
+        }
         std::string StringPacket(reinterpret_cast<const char*>(Packet.data()), Packet.size());
         int PID = -1;
         int VID = -1;
@@ -336,6 +374,9 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
             if (static_cast<int>(pkt.pid) != LockedClient->GetID()) {
                 return;
             }
+            if (!IsFiniteBinaryPosPacket(pkt)) {
+                return;
+            }
 
             const int vidInt = static_cast<int>(pkt.vid);
             const bool isTeleport = (pkt.flags & 0x01u) != 0;
@@ -343,19 +384,27 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
                 return;
             }
 
-            // Fill authoritative entity metadata if server plugin assigned it
+            // Fill authoritative entity metadata if server plugin assigned it; otherwise clear client-supplied meta.
             if (auto meta = LockedClient->GetCarMeta(vidInt); meta.has_value()) {
                 pkt.kind = meta->Kind;
                 pkt.generation = meta->Generation;
                 pkt.ownerId = meta->OwnerId >= 0 ? static_cast<uint16_t>(meta->OwnerId) : 0xFFFFu;
-                std::memcpy(Packet.data(), &pkt, sizeof(BinaryPosPacket));
+            } else {
+                pkt.kind = 0;
+                pkt.generation = 0;
+                pkt.ownerId = 0xFFFFu;
             }
+            std::memcpy(Packet.data(), &pkt, sizeof(BinaryPosPacket));
 
             PPSMonitor.IncrementInternalPPS();
             Network.SendToAll(LockedClient.get(), Packet, false, false);
 
             // Store binary snapshot directly; JSON is formatted lazily in GetCarPositionRaw().
             LockedClient->SetCarPositionBinary(vidInt, pkt);
+            return;
+        }
+
+        if (Packet.size() < 3) {
             return;
         }
 
@@ -387,13 +436,14 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
 void TServer::HandleEvent(TClient& c, const std::string& RawData) {
     // E:Name:Data
     // Data is allowed to have ':'
-    if (RawData.size() < 2) {
-        beammp_debugf("Client '{}' ({}) tried to send an empty event, ignoring", c.GetName(), c.GetID());
+    if (RawData.size() < 3 || RawData[1] != ':') {
+        beammp_debugf("Client '{}' ({}) tried to send an empty or malformed event, ignoring", c.GetName(), c.GetID());
         return;
     }
     auto NameDataSep = RawData.find(':', 2);
-    if (NameDataSep == std::string::npos) {
+    if (NameDataSep == std::string::npos || NameDataSep <= 2) {
         beammp_warn("received event in invalid format (missing ':'), got: '" + RawData + "'");
+        return;
     }
     std::string Name = RawData.substr(2, NameDataSep - 2);
     std::string Data = RawData.substr(NameDataSep + 1);
@@ -422,9 +472,8 @@ bool TServer::IsUnicycle(TClient& c, const std::string& CarJson) {
     return false;
 }
 
-bool TServer::ShouldSpawn(TClient& c, const std::string& CarJson, int ID) {
+bool TServer::ShouldSpawn(TClient& c, const std::string& CarJson, int /*ID*/) {
     if (IsUnicycle(c, CarJson) && c.GetUnicycleID() < 0) {
-        c.SetUnicycleID(ID);
         return true;
     } else {
         return c.GetCarCount() < Application::Settings.getAsInt(Settings::Key::General_MaxCars);
@@ -465,8 +514,12 @@ void TServer::ParseVehicle(TClient& c, const std::string& Pckt, TNetwork& Networ
 
             bool SpawnConfirmed = false;
             auto CarJsonDoc = nlohmann::json::parse(CarJson, nullptr, false);
+            const bool isUnicycle = IsUnicycle(c, CarJson);
             if (ShouldSpawn(c, CarJson, CarID) && !ShouldntSpawn && !CarJsonDoc.is_discarded()) {
                 c.AddNewCar(CarID, CarJsonDoc);
+                if (isUnicycle && c.GetUnicycleID() < 0) {
+                    c.SetUnicycleID(CarID);
+                }
                 Network.SendToAll(nullptr, StringToVector(Packet), true, true);
                 SpawnConfirmed = true;
             } else {
@@ -583,7 +636,14 @@ void TServer::ParseVehicle(TClient& c, const std::string& Pckt, TNetwork& Networ
         return;
     }
     case 'm': {
-        Network.SendToAll(&c, StringToVector(Packet), false, true);
+        beammp_trace(std::string(("got 'Om' packet: '")) + Packet + ("' (") + std::to_string(Packet.size()) + (")"));
+        auto MaybePidVid = GetPidVid(Data.substr(0, Data.find(':', 1)));
+        if (MaybePidVid) {
+            std::tie(PID, VID) = MaybePidVid.value();
+        }
+        if (PID != -1 && VID != -1 && PID == c.GetID()) {
+            Network.SendToAll(&c, StringToVector(Packet), false, true);
+        }
         return;
     }
     case 'p': {
@@ -611,8 +671,11 @@ void TServer::ParseVehicle(TClient& c, const std::string& Pckt, TNetwork& Networ
 
             if (CarData.contains("vcf") && CarData.at("vcf").is_object())
                 if (CarData.at("vcf").contains("paints") && CarData.at("vcf").at("paints").is_array()) {
-                    CarData.at("vcf")["paints"] = nlohmann::json::parse(Data);
-                    c.SetCarData(VID, CarData);
+                    auto parsedPaints = nlohmann::json::parse(Data, nullptr, false);
+                    if (!parsedPaints.is_discarded()) {
+                        CarData.at("vcf")["paints"] = std::move(parsedPaints);
+                        c.SetCarData(VID, CarData);
+                    }
                 }
 
         }

@@ -25,12 +25,30 @@ class TResourceManager {
 public:
     TResourceManager();
 
-    [[nodiscard]] size_t MaxModSize() const { return mMaxModSize; }
-    [[nodiscard]] std::string FileList() const { return mFileList; }
-    [[nodiscard]] std::string TrimmedList() const { return mTrimmedList; }
-    [[nodiscard]] std::string FileSizes() const { return mFileSizes; }
-    [[nodiscard]] int ModsLoaded() const { return mModsLoaded; }
-    [[nodiscard]] nlohmann::json GetMods() const { return mMods; }
+    [[nodiscard]] size_t MaxModSize() const {
+        std::lock_guard<std::mutex> Lock(mModsMutex);
+        return mMaxModSize;
+    }
+    [[nodiscard]] std::string FileList() const {
+        std::lock_guard<std::mutex> Lock(mModsMutex);
+        return mFileList;
+    }
+    [[nodiscard]] std::string TrimmedList() const {
+        std::lock_guard<std::mutex> Lock(mModsMutex);
+        return mTrimmedList;
+    }
+    [[nodiscard]] std::string FileSizes() const {
+        std::lock_guard<std::mutex> Lock(mModsMutex);
+        return mFileSizes;
+    }
+    [[nodiscard]] int ModsLoaded() const {
+        std::lock_guard<std::mutex> Lock(mModsMutex);
+        return mModsLoaded;
+    }
+    [[nodiscard]] nlohmann::json GetMods() const {
+        std::lock_guard<std::mutex> Lock(mModsMutex);
+        return mMods;
+    }
 
     void RefreshFiles();
     void SetProtected(const std::string& ModName, bool Protected);
@@ -42,6 +60,6 @@ private:
     std::string mTrimmedList;
     int mModsLoaded = 0;
 
-    std::mutex mModsMutex;
+    mutable std::mutex mModsMutex;
     nlohmann::json mMods = nlohmann::json::array();
 };

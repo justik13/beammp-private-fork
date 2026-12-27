@@ -26,6 +26,8 @@
 #include "LuaAPI.h"
 #include "TLuaEngine.h"
 
+#include <cctype>
+#include <cstdio>
 #include <ctime>
 #include <lua.hpp>
 #include <mutex>
@@ -78,21 +80,26 @@ TEST_CASE("TrimString") {
 static std::string GetDate() {
     std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
     time_t tt = std::chrono::system_clock::to_time_t(now);
-    auto local_tm = std::localtime(&tt);
-    char buf[30];
+    std::tm local_tm {};
+#if defined(BEAMMP_WINDOWS)
+    localtime_s(&local_tm, &tt);
+#else
+    localtime_r(&tt, &local_tm);
+#endif
+    char buf[32];
     std::string date;
     if (Application::Settings.getAsBool(Settings::Key::General_Debug)) {
-        std::strftime(buf, sizeof(buf), "[%d/%m/%y %T.", local_tm);
+        std::strftime(buf, sizeof(buf), "[%d/%m/%y %T.", &local_tm);
         date += buf;
         auto seconds = std::chrono::time_point_cast<std::chrono::seconds>(now);
         auto fraction = now - seconds;
-        size_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(fraction).count();
-        char fracstr[5];
-        std::sprintf(fracstr, "%03lu", ms);
+        const size_t ms = static_cast<size_t>(std::chrono::duration_cast<std::chrono::milliseconds>(fraction).count());
+        char fracstr[16];
+        std::snprintf(fracstr, sizeof(fracstr), "%03zu", ms);
         date += fracstr;
         date += "] ";
     } else {
-        std::strftime(buf, sizeof(buf), "[%d/%m/%y %T] ", local_tm);
+        std::strftime(buf, sizeof(buf), "[%d/%m/%y %T] ", &local_tm);
         date += buf;
     }
 
@@ -311,8 +318,8 @@ void TConsole::Command_Kick(const std::string&, const std::vector<std::string>& 
     bool Kicked = false;
     // TODO: this sucks, tolower is locale-dependent.
     auto NameCompare = [](std::string Name1, std::string Name2) -> bool {
-        std::for_each(Name1.begin(), Name1.end(), [](char& c) { c = char(std::tolower(char(c))); });
-        std::for_each(Name2.begin(), Name2.end(), [](char& c) { c = char(std::tolower(char(c))); });
+        std::for_each(Name1.begin(), Name1.end(), [](char& c) { c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
+        std::for_each(Name2.begin(), Name2.end(), [](char& c) { c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
         return StringStartsWith(Name1, Name2) || StringStartsWith(Name2, Name1);
     };
     mLuaEngine->Server().ForEachClient([&](std::weak_ptr<TClient> Client) -> bool {
@@ -348,11 +355,11 @@ std::tuple<std::string, std::vector<std::string>> TConsole::ParseCommand(const s
     while (Ptr != End) {
         std::string Arg = "";
         // advance while space
-        while (Ptr != End && std::isspace(*Ptr))
+        while (Ptr != End && std::isspace(static_cast<unsigned char>(*Ptr)))
             ++Ptr;
         PrevPtr = Ptr;
         // advance while NOT space, also handle quotes
-        while (Ptr != End && !std::isspace(*Ptr)) {
+        while (Ptr != End && !std::isspace(static_cast<unsigned char>(*Ptr))) {
             // TODO: backslash escaping quotes
             for (char Quote : { '"', '\'', '`' }) {
                 if (*Ptr == Quote) {
@@ -375,7 +382,7 @@ std::tuple<std::string, std::vector<std::string>> TConsole::ParseCommand(const s
         Arg = std::string(PrevPtr, std::string::size_type(Ptr - PrevPtr));
         // remove quotes if enclosed in quotes
         for (char Quote : { '"', '\'', '`' }) {
-            if (!Arg.empty() && Arg.at(0) == Quote && Arg.at(Arg.size() - 1) == Quote) {
+            if (Arg.size() >= 2 && Arg.at(0) == Quote && Arg.at(Arg.size() - 1) == Quote) {
                 Arg = Arg.substr(1, Arg.size() - 2);
                 break;
             }
@@ -828,7 +835,7 @@ void TConsole::InitializeCommandline() {
                 } else {
                     std::string prefix { }; // stores non-table part of input
                     for (size_t i = stub.length(); i > 0; i--) { // separate table from input
-                        if (!std::isalnum(stub[i - 1]) && stub[i - 1] != '_' && stub[i - 1] != '.') {
+                        if (!std::isalnum(static_cast<unsigned char>(stub[i - 1])) && stub[i - 1] != '_' && stub[i - 1] != '.') {
                             prefix = stub.substr(0, i);
                             stub = stub.substr(i);
                             break;

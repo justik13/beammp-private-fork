@@ -111,6 +111,8 @@ private:
     std::mutex mUDPSendMutex;
     std::atomic<int64_t> mLastUdpWarnMs { 0 };
     std::atomic<uint64_t> mSuppressedUdpWarns { 0 };
+    std::atomic<int64_t> mLastUdpRcvWarnMs { 0 };
+    std::atomic<uint64_t> mSuppressedUdpRcvWarns { 0 };
     mutable std::mutex mClientsByIdMutex;
     std::unordered_map<int, std::weak_ptr<TClient>> mClientsById;
     TConnectionLimiter mConnectionLimiter;

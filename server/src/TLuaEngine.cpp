@@ -28,6 +28,7 @@
 #include "TLuaResult.h"
 #include "sol/object.hpp"
 
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <fmt/core.h>
@@ -389,8 +390,12 @@ void TLuaEngine::CollectAndInitPlugins() {
     std::sort(PluginsEntries.begin(), PluginsEntries.end(), [](const fs::path& first, const fs::path& second) {
         auto firstStr = first.string();
         auto secondStr = second.string();
-        std::transform(firstStr.begin(), firstStr.end(), firstStr.begin(), ::tolower);
-        std::transform(secondStr.begin(), secondStr.end(), secondStr.begin(), ::tolower);
+        std::transform(firstStr.begin(), firstStr.end(), firstStr.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        std::transform(secondStr.begin(), secondStr.end(), secondStr.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
         return firstStr < secondStr;
     });
 
@@ -754,7 +759,7 @@ sol::table TLuaEngine::StateThreadData::Lua_HttpCreateConnection(const std::stri
     table["port"] = port;
     auto client = std::make_shared<httplib::Client>(host, port);
     table[InternalClient] = client;
-    table.set_function("Get", [&InternalClient](const sol::table& table, const std::string& path, const sol::table& headers) {
+    table.set_function("Get", [InternalClient](const sol::table& table, const std::string& path, const sol::table& headers) {
         httplib::Headers GetHeaders;
         for (const auto& pair : headers) {
             if (pair.first.is<std::string>() && pair.second.is<std::string>()) {
@@ -806,7 +811,13 @@ static auto GetSettingName = [](int id) -> const char* {
     }
 };
 
-static void JsonDecodeRecursive(sol::state_view& StateView, sol::table& table, const std::string& left, const nlohmann::json& right) {
+static constexpr size_t MAX_JSON_DECODE_DEPTH = 64;
+
+static void JsonDecodeRecursive(sol::state_view& StateView, sol::table& table, const std::string& left, const nlohmann::json& right, size_t depth = 0) {
+    if (depth > MAX_JSON_DECODE_DEPTH) {
+        beammp_lua_error("JsonDecode max recursion depth (64) exceeded, ignoring nested value");
+        return;
+    }
     switch (right.type()) {
     case nlohmann::detail::value_t::null:
         AddToTable(table, left, sol::lua_nil_t { });
@@ -815,7 +826,7 @@ static void JsonDecodeRecursive(sol::state_view& StateView, sol::table& table, c
         auto value = table.create();
         value.clear();
         for (const auto& entry : right.items()) {
-            JsonDecodeRecursive(StateView, value, entry.key(), entry.value());
+            JsonDecodeRecursive(StateView, value, entry.key(), entry.value(), depth + 1);
         }
         AddToTable(table, left, value);
         break;
@@ -824,7 +835,7 @@ static void JsonDecodeRecursive(sol::state_view& StateView, sol::table& table, c
         auto value = table.create();
         value.clear();
         for (const auto& entry : right.items()) {
-            JsonDecodeRecursive(StateView, value, "", entry.value());
+            JsonDecodeRecursive(StateView, value, "", entry.value(), depth + 1);
         }
         AddToTable(table, left, value);
         break;
@@ -985,15 +996,19 @@ TLuaEngine::StateThreadData::StateThreadData(const std::string& Name, TLuaStateI
     MPTable.set_function("CreateEventTimer", [&](sol::variadic_args Args) {
         if (Args.size() < 2 || Args.size() > 3) {
             beammp_lua_error("CreateEventTimer expects 2 or 3 arguments.");
+            return;
         }
         if (Args.get_type(0) != sol::type::string) {
             beammp_lua_error("CreateEventTimer expects 1st argument to be a string");
+            return;
         }
         if (Args.get_type(1) != sol::type::number) {
             beammp_lua_error("CreateEventTimer expects 2nd argument to be a number");
+            return;
         }
         if (Args.size() == 3 && Args.get_type(2) != sol::type::number) {
             beammp_lua_error("CreateEventTimer expects 3rd argument to be a number (MP.CallStrategy)");
+            return;
         }
         auto EventName = Args.get<std::string>(0);
         auto IntervalMS = Args.get<size_t>(1);
@@ -1142,9 +1157,15 @@ TLuaEngine::StateThreadData::StateThreadData(const std::string& Name, TLuaStateI
 }
 
 std::shared_ptr<TLuaVoidResult> TLuaEngine::StateThreadData::EnqueueScript(const TLuaChunk& Script) {
-    std::unique_lock Lock(mStateExecuteQueueMutex);
     auto Result = std::make_shared<TLuaVoidResult>(mStateId);
-    mStateExecuteQueue.push({ Script, Result });
+    {
+        std::unique_lock Lock(mStateExecuteQueueMutex);
+        mStateExecuteQueue.push({ Script, Result });
+    }
+    {
+        std::lock_guard<std::mutex> CondLock(mStateFunctionQueueMutex);
+    }
+    mStateFunctionQueueCond.notify_all();
     return Result;
 }
 
@@ -1232,8 +1253,14 @@ void TLuaEngine::StateThreadData::operator()() {
             std::unique_lock Lock(mStateFunctionQueueMutex);
             auto NotExpired = mStateFunctionQueueCond.wait_for(Lock,
                 std::chrono::milliseconds(500),
-                [&]() -> bool { return !mStateFunctionQueue.empty(); });
-            if (NotExpired) {
+                [&]() -> bool {
+                    if (!mStateFunctionQueue.empty()) {
+                        return true;
+                    }
+                    std::unique_lock ExecLock(mStateExecuteQueueMutex);
+                    return !mStateExecuteQueue.empty();
+                });
+            if (NotExpired && !mStateFunctionQueue.empty()) {
                 auto ProfStart = prof::now();
                 auto TheQueuedFunction = std::move(mStateFunctionQueue.front());
                 mStateFunctionQueue.erase(mStateFunctionQueue.begin());

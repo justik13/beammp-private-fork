@@ -48,6 +48,7 @@ void TPPSMonitor::operator()() {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         int C = 0, V = 0;
         if (mServer.ClientCount() == 0) {
+            mInternalPPS.store(0, std::memory_order_relaxed);
             Application::SetPPS("-");
             continue;
         }
@@ -79,12 +80,12 @@ void TPPSMonitor::operator()() {
             Network().DisconnectClient(*ClientToKick, "Timeout");
         }
         TimedOutClients.clear();
-        if (C == 0 || mInternalPPS == 0) {
+        const int ppsSnapshot = mInternalPPS.exchange(0, std::memory_order_relaxed);
+        if (C == 0 || ppsSnapshot == 0) {
             Application::SetPPS("-");
         } else {
-            int R = (mInternalPPS / C) / V;
+            int R = (ppsSnapshot / C) / V;
             Application::SetPPS(std::to_string(R));
         }
-        mInternalPPS = 0;
     }
 }

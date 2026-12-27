@@ -21,12 +21,16 @@
 #include "Env.h"
 #include "Settings.h"
 #include "TConfig.h"
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
 #include <iostream>
 #include <istream>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <type_traits>
 
 // General
@@ -123,8 +127,8 @@ void TConfig::FlushToFile() {
     SetComment(data["General"][StrLogChat.data()].comments(), " Whether to log chat messages in the console / log");
     data["General"][StrDebug.data()] = Application::Settings.getAsBool(Settings::Key::General_Debug);
     data["General"][StrPrivate.data()] = Application::Settings.getAsBool(Settings::Key::General_Private);
-    SetComment(data["General"][StrInformationPacket.data()].comments(), " Unused in this private fork (kept for LuaAPI compatibility)");
     data["General"][StrInformationPacket.data()] = Application::Settings.getAsBool(Settings::Key::General_InformationPacket);
+    SetComment(data["General"][StrInformationPacket.data()].comments(), " Unused in this private fork (kept for LuaAPI compatibility)");
     data["General"][StrAllowGuests.data()] = Application::Settings.getAsBool(Settings::Key::General_AllowGuests);
     SetComment(data["General"][StrAllowGuests.data()].comments(), " Whether to allow guests");
     data["General"][StrIP.data()] = Application::Settings.getAsString(Settings::Key::General_IP);
@@ -144,17 +148,30 @@ void TConfig::FlushToFile() {
     Ss << "# This is the BeamMP Private Fork Server config file.\n"
           "# Optional Password can be set under [General] to restrict access.\n"
        << toml::format(data);
-    auto File = std::fopen(mConfigFileName.c_str(), "w+");
+    const std::string tmpPath = mConfigFileName + ".tmp";
+    auto File = std::fopen(tmpPath.c_str(), "wb");
     if (!File) {
         beammp_error("Failed to create/write to config file: " + GetPlatformAgnosticErrorString());
         throw std::runtime_error("Failed to create/write to config file");
     }
     auto Str = Ss.str();
     auto N = std::fwrite(Str.data(), sizeof(char), Str.size(), File);
-    if (N != Str.size()) {
-        beammp_error("Failed to write to config file properly, config file might be misshapen");
+    const bool writeOk = (N == Str.size()) && (std::fflush(File) == 0) && (std::ferror(File) == 0);
+    const bool closeOk = (std::fclose(File) == 0);
+    if (!writeOk || !closeOk) {
+        std::error_code rmEc;
+        fs::remove(tmpPath, rmEc);
+        beammp_error("Failed to write to config temp file properly");
+        throw std::runtime_error("Failed to write to config temp file");
     }
-    std::fclose(File);
+    std::error_code renameEc;
+    fs::rename(tmpPath, mConfigFileName, renameEc);
+    if (renameEc) {
+        std::error_code rmEc;
+        fs::remove(tmpPath, rmEc);
+        beammp_errorf("Failed to atomically replace config file '{}': {}", mConfigFileName, renameEc.message());
+        throw std::runtime_error("Failed to atomically replace config file");
+    }
 }
 
 void TConfig::CreateConfigFile() {
@@ -184,8 +201,15 @@ void TConfig::TryReadValue(toml::value& Table, const std::string& Category, cons
                     [&envp, &key](std::string) {
                         Application::Settings.set(key, std::string(envp));
                     },
-                    [&envp, &key](int) {
-                        Application::Settings.set(key, int(std::strtol(envp, nullptr, 10)));
+                    [&envp, &key, &Key](int) {
+                        errno = 0;
+                        char* end = nullptr;
+                        const long val = std::strtol(envp, &end, 10);
+                        if (errno != 0 || end == envp || *end != '\0'
+                            || val < std::numeric_limits<int>::min() || val > std::numeric_limits<int>::max()) {
+                            throw std::invalid_argument("Invalid integer value for env var of setting '" + std::string(Key) + "'");
+                        }
+                        Application::Settings.set(key, static_cast<int>(val));
                     },
                     [&envp, &key](bool) {
                         auto Str = std::string(envp);
@@ -205,10 +229,15 @@ void TConfig::TryReadValue(toml::value& Table, const std::string& Category, cons
             else
                 beammp_warnf("Value '{}.{}' has unexpected type, expected type 'string'", Category, Key);
         } else if constexpr (std::is_same_v<T, int>) {
-            if (Table[Category.c_str()][Key.data()].is_integer())
-                Application::Settings.set(key, int(Table[Category.c_str()][Key.data()].as_integer()));
-            else
+            if (Table[Category.c_str()][Key.data()].is_integer()) {
+                const auto rawVal = Table[Category.c_str()][Key.data()].as_integer();
+                if (rawVal < std::numeric_limits<int>::min() || rawVal > std::numeric_limits<int>::max()) {
+                    throw std::out_of_range("Value '" + Category + "." + std::string(Key) + "' is out of 32-bit integer range");
+                }
+                Application::Settings.set(key, static_cast<int>(rawVal));
+            } else {
                 beammp_warnf("Value '{}.{}' has unexpected type, expected type 'integer'", Category, Key);
+            }
         } else if constexpr (std::is_same_v<T, bool>) {
             if (Table[Category.c_str()][Key.data()].is_boolean())
                 Application::Settings.set(key, Table[Category.c_str()][Key.data()].as_boolean());
@@ -257,6 +286,19 @@ void TConfig::ParseFromFile(std::string_view name) {
             TryReadValue(data, "General", StrPassword, EnvStrPassword, Settings::Key::General_Password);
         }
 
+        const int port = Application::Settings.getAsInt(Settings::Key::General_Port);
+        if (port < 1 || port > 65535) {
+            throw std::out_of_range("General.Port must be in range 1..65535");
+        }
+        const int maxPlayers = Application::Settings.getAsInt(Settings::Key::General_MaxPlayers);
+        if (maxPlayers < 1) {
+            throw std::out_of_range("General.MaxPlayers must be >= 1");
+        }
+        const int maxCars = Application::Settings.getAsInt(Settings::Key::General_MaxCars);
+        if (maxCars < 0) {
+            throw std::out_of_range("General.MaxCars must be >= 0");
+        }
+
     } catch (const std::exception& err) {
         beammp_error("Error parsing config file value: " + std::string(err.what()));
         mFailed = true;
@@ -294,6 +336,9 @@ void TConfig::PrintDebug() {
 std::string TConfig::TagsAsPrettyArray() const {
     std::vector<std::string> TagsArray = {};
     SplitString(Application::Settings.getAsString(Settings::General_Tags), ',', TagsArray);
+    if (TagsArray.empty()) {
+        return "";
+    }
     std::string Pretty = {};
     for (size_t i = 0; i < TagsArray.size() - 1; ++i) {
         Pretty += '\"' + TagsArray[i] + "\", ";

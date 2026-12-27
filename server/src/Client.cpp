@@ -20,8 +20,42 @@
 
 #include "CustomAssert.h"
 #include "TServer.h"
+#include <cmath>
 #include <memory>
 #include <optional>
+
+static int64_t NowSteadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+static bool IsFiniteBinaryPos(const BinaryPosPacket& pkt) {
+    if (!std::isfinite(pkt.sendMs)) {
+        return false;
+    }
+    for (float v : pkt.pos) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
+    }
+    for (float v : pkt.vel) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
+    }
+    for (float v : pkt.rot) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
+    }
+    for (float v : pkt.rvel) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 void TClient::DeleteCar(int Ident) {
     // TODO: Send delete packets
@@ -95,6 +129,10 @@ std::string TClient::GetCarPositionRaw(int Ident) {
         }
     }
     if (hasBinary) {
+        if (!IsFiniteBinaryPos(pkt)) {
+            beammp_debugf("Failed to format vehicle position for {}: non-finite binary values", Ident);
+            return "";
+        }
         const double timSec = pkt.sendMs / 1000.0;
         const double pingSec = static_cast<double>(pkt.senderRttMs) / 1000.0;
         return fmt::format(
@@ -119,13 +157,16 @@ bool TClient::Disconnect(std::string_view Reason) {
     beammp_debugf("Disconnecting client {} for reason: {}", GetID(), Reason);
     boost::system::error_code ec;
     if (mSocket.is_open()) {
+        // Never lock mTCPSendMutex here (avoids lock-order cycles with ClientKick).
+        // Never close() here while another thread may still be inside send/sendfile;
+        // ~TClient() performs final socket close once all references are gone.
+        mSocket.cancel(ec);
+        if (ec) {
+            beammp_debugf("Failed to cancel client socket operations: {}", ec.message());
+        }
         mSocket.shutdown(socket_base::shutdown_both, ec);
         if (ec) {
             beammp_debugf("Failed to shutdown client socket: {}", ec.message());
-        }
-        mSocket.close(ec);
-        if (ec) {
-            beammp_debugf("Failed to close client socket: {}", ec.message());
         }
     } else {
         beammp_debug("Socket is already closed.");
@@ -137,28 +178,69 @@ bool TClient::Disconnect(std::string_view Reason) {
 }
 
 void TClient::SetCarPosition(int Ident, const std::string& Data) {
+    if (Ident < 0) {
+        return;
+    }
+    const bool hasCar = HasCar(Ident);
     std::unique_lock lock(mVehiclePositionMutex);
-    mVehiclePosition[size_t(Ident)] = Data;
-    mVehicleBinaryPosition.erase(size_t(Ident));
+    const size_t key = static_cast<size_t>(Ident);
+    if (!hasCar && mVehiclePosition.find(key) == mVehiclePosition.end()
+        && mVehicleBinaryPosition.find(key) == mVehicleBinaryPosition.end()
+        && (mVehiclePosition.size() + mVehicleBinaryPosition.size()) >= MAX_TRACKED_VEHICLE_POSITIONS) {
+        return;
+    }
+    mVehiclePosition[key] = Data;
+    mVehicleBinaryPosition.erase(key);
 }
 
 void TClient::SetCarPositionBinary(int Ident, const BinaryPosPacket& Data) {
+    if (Ident < 0 || !IsFiniteBinaryPos(Data)) {
+        return;
+    }
+    const bool hasCar = HasCar(Ident);
     std::unique_lock lock(mVehiclePositionMutex);
-    mVehicleBinaryPosition[size_t(Ident)] = Data;
-    mVehiclePosition.erase(size_t(Ident));
+    const size_t key = static_cast<size_t>(Ident);
+    if (!hasCar && mVehiclePosition.find(key) == mVehiclePosition.end()
+        && mVehicleBinaryPosition.find(key) == mVehicleBinaryPosition.end()
+        && (mVehiclePosition.size() + mVehicleBinaryPosition.size()) >= MAX_TRACKED_VEHICLE_POSITIONS) {
+        return;
+    }
+    mVehicleBinaryPosition[key] = Data;
+    mVehiclePosition.erase(key);
 }
 
 bool TClient::AcceptPositionSeq(int Ident, uint32_t Seq, bool ForceAccept) {
+    if (Ident < 0) {
+        return false;
+    }
+    const bool hasCar = HasCar(Ident);
     std::unique_lock lock(mVehiclePositionMutex);
     auto it = mVehicleLastSeq.find(Ident);
-    if (ForceAccept || it == mVehicleLastSeq.end() || Seq == 0) {
+    if (it == mVehicleLastSeq.end()) {
+        if (!hasCar && mVehicleLastSeq.size() >= MAX_TRACKED_VEHICLE_POSITIONS) {
+            return false;
+        }
         mVehicleLastSeq[Ident] = Seq;
+        return true;
+    }
+    if (ForceAccept || Seq == 0) {
+        it->second = Seq;
         return true;
     }
     const int32_t diff = static_cast<int32_t>(Seq - it->second);
     if (diff > 0) {
         it->second = Seq;
         return true;
+    }
+    return false;
+}
+
+bool TClient::HasCar(int Ident) const {
+    std::unique_lock lock(mVehicleDataMutex);
+    for (const auto& v : mVehicleData) {
+        if (v.ID() == Ident) {
+            return true;
+        }
     }
     return false;
 }
@@ -213,9 +295,10 @@ void TClient::SetCarData(int Ident, const nlohmann::json& Data) {
 int TClient::GetCarCount() const {
     // mVechileData holds both unicycle and cars which both count towards the maximum car count
     // spawning a unicycle meant reaching the max, hence being unable to spawn car. this dirty fixes the problem for now.
+    const int unicycleId = mUnicycleID.load(std::memory_order_acquire);
     std::unique_lock lock(mVehicleDataMutex);
     for (auto& v : mVehicleData) {
-        if (v.ID() == mUnicycleID) {
+        if (v.ID() == unicycleId) {
             return int(mVehicleData.size() - 1);
         }
     }
@@ -260,7 +343,7 @@ void TClient::EnqueuePacket(const std::vector<uint8_t>& Packet) {
             mPacketsSync.pop();
             const size_t dropped = mDroppedQueuedPackets.fetch_add(1, std::memory_order_relaxed) + 1;
             if (dropped == 1 || (dropped % 100) == 0) {
-                beammp_warnf("MissedPacketQueue overflow for client {} (limit {}), dropped {} oldest packet(s)", mID, MAX_MISSED_PACKET_QUEUE, dropped);
+                beammp_warnf("MissedPacketQueue overflow for client {} (limit {}), dropped {} oldest packet(s)", mID.load(std::memory_order_relaxed), MAX_MISSED_PACKET_QUEUE, dropped);
             }
         }
         mPacketsSync.push(Packet);
@@ -271,21 +354,47 @@ void TClient::EnqueuePacket(const std::vector<uint8_t>& Packet) {
 TClient::TClient(TServer& Server, ip::tcp::socket&& Socket)
     : mServer(Server)
     , mSocket(std::move(Socket))
-    , mLastPingTime(std::chrono::high_resolution_clock::now()) {
+    , mLastPingTime(NowSteadyNs()) {
 }
 
 TClient::~TClient() {
+    boost::system::error_code ec;
+    if (mSocket.is_open()) {
+        mSocket.cancel(ec);
+        mSocket.close(ec);
+    }
     beammp_debugf("client destroyed: {} ('{}')", this->GetID(), this->GetName());
 }
 
+void TClient::SetUDPAddr(const ip::udp::endpoint& Addr) {
+    std::lock_guard<std::mutex> lock(mUDPMetaMutex);
+    mUDPAddress = Addr;
+}
+
+ip::udp::endpoint TClient::GetUDPAddr() const {
+    std::lock_guard<std::mutex> lock(mUDPMetaMutex);
+    return mUDPAddress;
+}
+
+void TClient::SetMagic(std::vector<uint8_t> magic) {
+    std::lock_guard<std::mutex> lock(mUDPMetaMutex);
+    mMagic = std::move(magic);
+}
+
+std::vector<uint8_t> TClient::GetMagic() const {
+    std::lock_guard<std::mutex> lock(mUDPMetaMutex);
+    return mMagic;
+}
+
 void TClient::UpdatePingTime() {
-    mLastPingTime = std::chrono::high_resolution_clock::now();
+    mLastPingTime.store(NowSteadyNs(), std::memory_order_relaxed);
 }
 int TClient::SecondsSinceLastPing() {
-    auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::high_resolution_clock::now() - mLastPingTime)
-                       .count();
-    return int(seconds);
+    const int64_t diffNs = NowSteadyNs() - mLastPingTime.load(std::memory_order_relaxed);
+    if (diffNs <= 0) {
+        return 0;
+    }
+    return int(diffNs / 1000000000LL);
 }
 
 std::optional<std::weak_ptr<TClient>> GetClient(TServer& Server, int ID) {

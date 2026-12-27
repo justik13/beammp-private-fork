@@ -21,22 +21,16 @@
 
 #if defined(BEAMMP_LINUX) || defined(BEAMMP_APPLE)
 #include <csignal>
+#include <unistd.h>
+static volatile sig_atomic_t gPendingShutdownSignals = 0;
+
 static void UnixSignalHandler(int sig) {
-    switch (sig) {
-    case SIGPIPE:
-        beammp_warn("ignoring SIGPIPE");
-        break;
-    case SIGTERM:
-        beammp_info("gracefully shutting down via SIGTERM");
-        Application::GracefullyShutdown();
-        break;
-    case SIGINT:
-        beammp_info("gracefully shutting down via SIGINT");
-        Application::GracefullyShutdown();
-        break;
-    default:
-        beammp_debug("unhandled signal: " + std::to_string(sig));
-        break;
+    if (sig == SIGTERM || sig == SIGINT) {
+        const sig_atomic_t count = gPendingShutdownSignals + 1;
+        gPendingShutdownSignals = count;
+        if (count >= 2) {
+            _exit(1);
+        }
     }
 }
 #endif // UNIX
@@ -65,16 +59,28 @@ BOOL WINAPI Win32CtrlC_Handler(DWORD CtrlType) {
 #endif // WINDOWS
 
 void SetupSignalHandlers() {
-    // signal handlers for unix#include <windows.h>
+    // signal handlers for unix
 #if defined(BEAMMP_LINUX) || defined(BEAMMP_APPLE)
     beammp_trace("registering handlers for signals");
-    signal(SIGPIPE, UnixSignalHandler);
-    signal(SIGTERM, UnixSignalHandler);
+    std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGTERM, UnixSignalHandler);
 #ifndef DEBUG
-    signal(SIGINT, UnixSignalHandler);
+    std::signal(SIGINT, UnixSignalHandler);
 #endif // DEBUG
 #elif defined(BEAMMP_WINDOWS)
     beammp_trace("registering handlers for CTRL_*_EVENTs");
     SetConsoleCtrlHandler(Win32CtrlC_Handler, TRUE);
+#endif
+}
+
+void ProcessPendingSignals() {
+#if defined(BEAMMP_LINUX) || defined(BEAMMP_APPLE)
+    static sig_atomic_t sHandledCount = 0;
+    const sig_atomic_t pending = gPendingShutdownSignals;
+    if (pending > sHandledCount) {
+        sHandledCount = pending;
+        beammp_info("gracefully shutting down via signal");
+        Application::GracefullyShutdown();
+    }
 #endif
 }
