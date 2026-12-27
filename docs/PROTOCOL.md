@@ -1,4 +1,4 @@
-# BeamMP Private Fork — Wire Protocol (`fork-1`, v1.1.0)
+# BeamMP Private Fork — Wire Protocol (`fork-1`, v1.1.1)
 
 Concise specification of the custom protocol extensions and wire formats implemented in this repository. All offsets, sizes, and field names match the actual source code.
 
@@ -23,6 +23,7 @@ BeamNG.drive Lua (Windows)
 - **Remote hop (`30814` TCP + UDP):**
   - **TCP:** framed `[int32_t LE payload_len][payload_bytes]` (after the initial 1-byte raw `'C'` handshake byte). Unauthenticated clients are capped at `4096` bytes per TCP header (`TNetwork.cpp`, gated by `TClient::IsAuthenticated()`), and `ABG:` decompression is rejected before authentication. Authenticated clients allow up to `100 MiB` (likewise in Lua `MPNetworkHelpers.receive`, which also buffers 1–3 byte `partial_header` reads and skips `len == 0` frames). TCP writes per client are serialized under `mTCPSendMutex` and sockets are closed in `~TClient()`; outbound Lua TCP writes queue partial tails in a bounded outbox (`4 MiB`).
   - **UDP:** unframed datagrams (server receive buffer `2048` bytes in `TNetwork::UDPRcvFromClient`). Used for `'Zb'` telemetry, `'u'` unreliable events (`<= 1200` B), and ping `'p'`. `ABG:` decompression in `GlobalParser` runs only for UDP packets (avoiding double decompression on TCP).
+  - **Clean shutdown (`v1.1.1`, Windows/POSIX):** console `exit` and OS signals go through cross-platform `RequestGracefulShutdown()` / `ProcessPendingSignals()` so shutdown runs on the main loop instead of inside signal/console handlers. `TNetwork` cancels/closes `mTCPAcceptor` and `mUDPSock` (under `mUDPSendMutex`), joins `mTCPThread`/`mUDPThread` (guarding against self-join), and waits up to `3s` for active `Identify` threads.
 
 ### Launcher -> Server Routing (`GlobalHandler.cpp`)
 
@@ -32,7 +33,7 @@ BeamNG.drive Lua (Windows)
 
 ## 2. `fork-1` Auth Handshake, Version Check & Rate Limit
 
-Server CMake embeds `SERVER_RELEASE_TAG` (default `"v1.1.0"`) and `FORK_PROTOCOL_VERSION` (`"fork-1"`) via `server/cmake/ReleaseTag.h.in` -> `generated/ReleaseTag.h`. `--version` prints:
+Server CMake embeds `SERVER_RELEASE_TAG` (default `"v1.1.1"`) and `FORK_PROTOCOL_VERSION` (`"fork-1"`) via `server/cmake/ReleaseTag.h.in` -> `generated/ReleaseTag.h`. `--version` prints:
 
 ```text
 BeamMP-Server v3.9.4 (<SERVER_RELEASE_TAG>, proto fork-1)
