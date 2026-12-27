@@ -21,6 +21,7 @@
 #include <atomic>
 
 static std::atomic<bool> gRequestedShutdown { false };
+static std::atomic<bool> gFromSignal { false };
 static std::atomic<bool> gShutdownDispatched { false };
 
 #if defined(BEAMMP_LINUX) || defined(BEAMMP_APPLE)
@@ -49,6 +50,7 @@ BOOL WINAPI Win32CtrlC_Handler(DWORD CtrlType) {
     case CTRL_BREAK_EVENT:
     case CTRL_CLOSE_EVENT: {
         const int count = gWinCtrlSignals.fetch_add(1, std::memory_order_acq_rel) + 1;
+        gFromSignal.store(true, std::memory_order_release);
         RequestGracefulShutdown();
         if (count >= 2) {
             ExitProcess(1);
@@ -81,14 +83,17 @@ void SetupSignalHandlers() {
 }
 
 void ProcessPendingSignals() {
-    bool shouldShutdown = gRequestedShutdown.load(std::memory_order_acquire);
+    bool fromSignal = gFromSignal.load(std::memory_order_acquire);
 #if defined(BEAMMP_LINUX) || defined(BEAMMP_APPLE)
     if (gPendingShutdownSignals > 0) {
-        shouldShutdown = true;
+        fromSignal = true;
     }
 #endif
+    const bool shouldShutdown = fromSignal || gRequestedShutdown.load(std::memory_order_acquire);
     if (shouldShutdown && !gShutdownDispatched.exchange(true, std::memory_order_acq_rel)) {
-        beammp_info("gracefully shutting down");
+        if (fromSignal) {
+            beammp_info("gracefully shutting down via signal");
+        }
         Application::GracefullyShutdown();
     }
 }

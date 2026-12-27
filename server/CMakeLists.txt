@@ -87,10 +87,10 @@ set(PRJ_SOURCES
 
 find_package(Lua REQUIRED)
 
-set(SERVER_RELEASE_TAG "v1.1.1" CACHE STRING "Embedded server release tag")
+set(SERVER_RELEASE_TAG "v1.1.2" CACHE STRING "Embedded server release tag")
 string(REGEX REPLACE "^\"|\"$" "" SERVER_RELEASE_TAG "${SERVER_RELEASE_TAG}")
 if (SERVER_RELEASE_TAG STREQUAL "")
-    set(SERVER_RELEASE_TAG "v1.1.1")
+    set(SERVER_RELEASE_TAG "v1.1.2")
 endif()
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseTag.h.in"
