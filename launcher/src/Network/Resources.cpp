@@ -112,17 +112,17 @@ std::string Auth(SOCKET Sock) {
 
     Res = TCPRcv(Sock);
 
-    if (Res[0] == 'E' || Res[0] == 'K') {
-        Abord();
-        CoreSend("L");
-        return "";
-    }
-
     if (Res.empty() || Res == "-") {
         info("Didn't Receive any mods...");
         CoreSend("L");
         TCPSend("Done", Sock);
         info("Done!");
+        return "";
+    }
+
+    if (Res[0] == 'E' || Res[0] == 'K') {
+        Abord();
+        CoreSend("L");
         return "";
     }
     return Res;
@@ -580,7 +580,7 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
                 Terminate = true;
             }
 
-            if (Utils::GetSha256HashReallyFastFile(PathToSaveTo) != ModInfoIter->Hash) {
+            if (Utils::GetSha256HashReallyFastFile(PathToSaveTo.native()) != ModInfoIter->Hash) {
                 error(beammp_wide("Failed to write or download the entire file '") + beammp_fs_string(PathToSaveTo) + beammp_wide("' correctly (hash mismatch)"));
                 Terminate = true;
             }

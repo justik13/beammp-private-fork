@@ -1,0 +1,3 @@
+#pragma once
+
+#define LAUNCHER_RELEASE_TAG "@LAUNCHER_RELEASE_TAG@"

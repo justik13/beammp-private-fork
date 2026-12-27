@@ -33,10 +33,18 @@
 #include "Utils.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
+
+#if __has_include("ReleaseTag.h")
+#include "ReleaseTag.h"
+#endif
+#ifndef LAUNCHER_RELEASE_TAG
+#define LAUNCHER_RELEASE_TAG "v0.3.0"
+#endif
 
 namespace fs = std::filesystem;
 
@@ -160,6 +168,40 @@ static void CopyToBuf(char* dst, size_t dstSize, const std::string& src) {
     size_t n = std::min(src.size(), dstSize - 1);
     std::memcpy(dst, src.data(), n);
     dst[n] = '\0';
+}
+
+static void ResolveIpAndPort(char* ipBuf, size_t ipBufSize, int& portVal, std::string& outIp) {
+    std::string ipStr = TrimAscii(ipBuf);
+    if (ipStr.empty()) {
+        ipStr = "127.0.0.1";
+        CopyToBuf(ipBuf, ipBufSize, ipStr);
+        outIp = ipStr;
+        return;
+    }
+    if (ipStr.front() != '[') {
+        size_t firstColon = ipStr.find(':');
+        if (firstColon != std::string::npos && firstColon == ipStr.rfind(':') && firstColon > 0) {
+            std::string hostPart = TrimAscii(ipStr.substr(0, firstColon));
+            std::string portPart = ipStr.substr(firstColon + 1);
+            bool allDigits = !portPart.empty();
+            for (char ch : portPart) {
+                if (ch < '0' || ch > '9') {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (allDigits && !hostPart.empty()) {
+                int parsedPort = 0;
+                auto [ptr, ec] = std::from_chars(portPart.data(), portPart.data() + portPart.size(), parsedPort);
+                if (ec == std::errc {} && ptr == portPart.data() + portPart.size() && parsedPort >= 1 && parsedPort <= 65535) {
+                    ipStr = hostPart;
+                    portVal = parsedPort;
+                    CopyToBuf(ipBuf, ipBufSize, ipStr);
+                }
+            }
+        }
+    }
+    outIp = ipStr;
 }
 
 static bool BrowseForFolder(HWND owner, std::string& outUtf8) {
@@ -289,7 +331,7 @@ int RunLauncherGui() {
     int posX = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
     int posY = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
 
-    std::wstring title = L"BeamMP Launcher v0.2.2";
+    std::wstring title = L"BeamMP Launcher " + Utils::ToWString(LAUNCHER_RELEASE_TAG);
     HWND hwnd = ::CreateWindowW(
         wc.lpszClassName, title.c_str(),
         WS_OVERLAPPEDWINDOW,
@@ -439,11 +481,8 @@ int RunLauncherGui() {
                 if (!isBusy) {
                     if (AccentButton("Подключиться", ImVec2(145.0f * dpiScale, 0))) {
                         std::string nickErr;
-                        std::string ipStr = TrimAscii(ipBuf);
-                        if (ipStr.empty()) {
-                            ipStr = "127.0.0.1";
-                            CopyToBuf(ipBuf, sizeof(ipBuf), ipStr);
-                        }
+                        std::string ipStr;
+                        ResolveIpAndPort(ipBuf, sizeof(ipBuf), portVal, ipStr);
                         if (!ValidateNickname(ConfiguredNickname, nickErr)) {
                             connectErr = nickErr + " (проверьте вкладку «Настройки»)";
                         } else if (portVal < 1 || portVal > 65535) {
@@ -466,11 +505,8 @@ int RunLauncherGui() {
 
                 ImGui::SameLine();
                 if (ImGui::Button("В избранное", ImVec2(130.0f * dpiScale, 0))) {
-                    std::string ipStr = TrimAscii(ipBuf);
-                    if (ipStr.empty()) {
-                        ipStr = "127.0.0.1";
-                        CopyToBuf(ipBuf, sizeof(ipBuf), ipStr);
-                    }
+                    std::string ipStr;
+                    ResolveIpAndPort(ipBuf, sizeof(ipBuf), portVal, ipStr);
                     if (portVal < 1 || portVal > 65535) {
                         connectErr = "Порт должен быть от 1 до 65535.";
                     } else {
