@@ -2112,7 +2112,7 @@ end
 local function onServerVehicleResetted(serverVehicleID, data)
 	--print("Reset Event Received for a player")
 	local gameVehicleID = getGameVehicleID(serverVehicleID) -- Get game ID
-	if localCounter - (lastResetTime[serverVehicleID] or 0) > 0.2 then
+	if localCounter - (lastResetTime[serverVehicleID] or 0) > 0.05 then
 		if gameVehicleID then
 			local veh = getObjectByID(gameVehicleID) -- Get associated vehicle
 			if veh then

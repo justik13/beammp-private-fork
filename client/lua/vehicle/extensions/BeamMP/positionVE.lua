@@ -79,7 +79,7 @@ local tpRvelSmoother = newTemporalSmoothingNonLinear(2,1000)
 -- Prediction (tightened for tandem drift; quadratic term damped by angular rate)
 local maxPredictAhead = 0.18
 local maxPredictBack = -0.10
-local packetTimeout = 0.15
+local packetTimeout = 0.35
 
 -- Smoothing
 local localVelSmoother = newVectorSmoothing(50)
@@ -96,6 +96,8 @@ local timeOffsetSmoother = newTemporalSmoothingNonLinear(2)
 local lastMailboxVersion = 0
 local lastMailboxName = nil
 local framesSinceReset = 0
+local timeSinceReset = 0
+local didResetTeleport = false
 local timer = 0
 local ownPing = 0
 local lastDT = 0
@@ -187,6 +189,8 @@ local function onReset()
 	remoteData.clockSynced = false
 	remoteData.directPredict = 0
 	framesSinceReset = 0
+	timeSinceReset = 0
+	didResetTeleport = false
 	tpTimer = 0
 	forceTpPending = false
 end
@@ -315,6 +319,7 @@ local function updateGFX(dt)
 	timer = timer + dt
 	lastDT = dt
 	framesSinceReset = framesSinceReset + 1
+	timeSinceReset = timeSinceReset + dt
 
 	if v.mpVehicleType == "L" or remoteData.timer < 0 or (timer - remoteData.recTime) > packetTimeout then return end
 
@@ -404,8 +409,10 @@ local function updateGFX(dt)
 		tpTimer = 0
 	end
 
-	if framesSinceReset > 5 then
-		if forceTpPending or framesSinceReset == 6 or tpTimer > (tpDelayAdd + abs(predictTime)) or posErrorLenSq > tpDist2*tpDist2 or rotErrorLenSq > tpRot2*tpRot2 then
+	-- Time-based reset settle (0.12s) behaves consistently across 20 FPS and 144 FPS.
+	local forceResetTp = (not didResetTeleport and timeSinceReset >= 0.12)
+	if timeSinceReset >= 0.10 and framesSinceReset >= 2 then
+		if forceTpPending or forceResetTp or tpTimer > (tpDelayAdd + abs(predictTime)) or posErrorLenSq > tpDist2*tpDist2 or rotErrorLenSq > tpRot2*tpRot2 then
 			local wasForced = forceTpPending
 			forceTpPending = false
 			local tpPredict = predictTime + dt
@@ -417,7 +424,8 @@ local function updateGFX(dt)
 			rvel:set(push3(remoteRvel) + push3(remoteRacc)*tpPredict*quadScale)
 			local tpPos = pos - velocityVE.cogRel:rotated(rot)
 
-			local noCounterVelocity = (framesSinceReset == 6 or wasForced) and 1 or 0
+			local noCounterVelocity = (forceResetTp or not didResetTeleport or wasForced) and 1 or 0
+			didResetTeleport = true
 			local posData = {pos = tpPos, vel = vel, vehVel = vehVel, rot = rot, rvel = rvel, noCounter = noCounterVelocity, forceTp = wasForced}
 			obj:queueGameEngineLua("positionGE.setPositionRotationVelocity("..obj:getID()..","..serialize(posData)..")")
 
@@ -428,6 +436,7 @@ local function updateGFX(dt)
 			remoteAccSmoother:reset()
 			remoteRaccSmoother:reset()
 			lastAcc = nil
+			lastRacc = nil
 			accErrorSmoother:reset()
 			raccErrorSmoother:reset()
 			return
@@ -453,7 +462,7 @@ local function updateGFX(dt)
 	local targetRaccMul = 1 - min(max(push3(targetRacc):dot(raccError)/(targetRacc:squaredLength()+maxRaccError*maxRaccError*dt),0),1)
 	targetRacc:setScaled(targetRaccMul)
 
-	if framesSinceReset > 5 then
+	if timeSinceReset >= 0.10 and framesSinceReset >= 2 then
 		if targetRacc:squaredLength() > minRotForce*minRotForce or vehVel:squaredLength() > 1 then
 			velocityVE.addAngularVelocity(targetAcc.x, targetAcc.y, targetAcc.z, targetRacc.x, targetRacc.y, targetRacc.z)
 		elseif targetAcc:squaredLength() > minPosForce*minPosForce then

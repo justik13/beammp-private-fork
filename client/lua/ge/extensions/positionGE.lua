@@ -469,16 +469,29 @@ local function setPosition(gameVehicleID, x, y, z)
 	veh:setPositionNoPhysicsReset(Point3F(x, y, z))
 end
 
+local function isFiniteNum(n)
+	return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
 local function setPositionRotationVelocity(gameVehicleID, positionData)
+	if not positionData then return end
 	local pos = positionData.pos
 	local newRot = positionData.rot
 	local vel = positionData.vel
 	local rvel = positionData.rvel
+	local vehVel = positionData.vehVel
 	local veh = getObjectByID(gameVehicleID)
-	if not veh then return end
+	if not veh or not pos or not newRot or not vel or not rvel or not vehVel then return end
+
+	-- Reject non-finite values and degenerate zero quaternions before teleporting physics.
+	if not (isFiniteNum(pos.x) and isFiniteNum(pos.y) and isFiniteNum(pos.z)) then return end
+	if not (isFiniteNum(newRot.x) and isFiniteNum(newRot.y) and isFiniteNum(newRot.z) and isFiniteNum(newRot.w)) then return end
+	if (newRot.x*newRot.x + newRot.y*newRot.y + newRot.z*newRot.z + newRot.w*newRot.w) < 1e-6 then return end
+	if not (isFiniteNum(vel.x) and isFiniteNum(vel.y) and isFiniteNum(vel.z)) then return end
+	if not (isFiniteNum(rvel.x) and isFiniteNum(rvel.y) and isFiniteNum(rvel.z)) then return end
+	if not (isFiniteNum(vehVel.x) and isFiniteNum(vehVel.y) and isFiniteNum(vehVel.z)) then return end
 
 	local localVel = veh:getVelocity()
-	local vehVel = positionData.vehVel
 
 	if not positionData.forceTp then
 		if math.abs(localVel.x) + math.abs(localVel.y) + math.abs(localVel.z) > (math.abs(vehVel.x) + math.abs(vehVel.y) + math.abs(vehVel.z))*5 then
