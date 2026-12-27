@@ -954,12 +954,26 @@ TEST_CASE("ReadSocketWithTimeout reads large payload") {
 
     constexpr size_t PacketSize = 2 * 1024 * 1024;
     std::vector<uint8_t> Sent(PacketSize, uint8_t(0x7A));
-    boost::asio::write(ClientSocket, boost::asio::buffer(Sent), Ec);
-    REQUIRE(!Ec);
     std::vector<uint8_t> Received(PacketSize);
-    const auto ReadEc = ReadSocketWithTimeout(ServerSocket, Received.data(), Received.size(), std::chrono::seconds(2));
+
+    // Write on a separate thread: Windows loopback TCP buffers are smaller than 2 MB,
+    // so a synchronous write before ReadSocketWithTimeout deadlocks.
+    boost::system::error_code WriteEc;
+    std::thread Writer([&]() {
+        boost::asio::write(ClientSocket, boost::asio::buffer(Sent), WriteEc);
+    });
+
+    const auto ReadEc = ReadSocketWithTimeout(ServerSocket, Received.data(), Received.size(), std::chrono::seconds(5));
+    if (ReadEc) {
+        // Close only ServerSocket (peer side) to unblock Writer without racing on ClientSocket.
+        boost::system::error_code CloseEc;
+        ServerSocket.shutdown(socket_base::shutdown_both, CloseEc);
+        ServerSocket.close(CloseEc);
+    }
+    Writer.join();
 
     CHECK(!ReadEc);
+    REQUIRE(!WriteEc);
     CHECK(Received == Sent);
 }
 
