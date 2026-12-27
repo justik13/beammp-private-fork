@@ -69,6 +69,8 @@ static std::string gUiStatus = "Готов";
 static bool gUiStatusErr = false;
 
 static std::mutex gAutoJoinMutex;
+static std::atomic<bool> gProbingServer { false };
+static std::atomic<uint64_t> gJoinGen { 0 };
 struct PendingAutoJoinState {
     bool pending = false;
     std::string ip;
@@ -76,6 +78,96 @@ struct PendingAutoJoinState {
     std::string password;
 };
 static PendingAutoJoinState gAutoJoin;
+
+static bool ProbeServerReachable(const std::string& host, int port, std::string& errOut, int timeoutMs = 2500) {
+#if defined(_WIN32)
+    WSADATA wsa {};
+    bool wsaOk = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    struct WsaGuard {
+        bool active;
+        ~WsaGuard() { if (active) WSACleanup(); }
+    } wsaGuard { wsaOk };
+
+    std::string resolvedIp = GetAddr(host);
+    if (resolvedIp == "DNS" || resolvedIp.find('.') == std::string::npos) {
+        errOut = "Не удалось найти адрес " + host + ".";
+        return false;
+    }
+
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        errOut = "Не удалось создать сокет для проверки сервера.";
+        return false;
+    }
+    struct SockGuard {
+        SOCKET fd;
+        ~SockGuard() { closesocket(fd); }
+    } sockGuard { s };
+
+    u_long nonBlocking = 1;
+    ioctlsocket(s, FIONBIO, &nonBlocking);
+
+    sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (inet_pton(AF_INET, resolvedIp.c_str(), &addr.sin_addr) != 1) {
+        errOut = "Некорректный IP-адрес: " + host;
+        return false;
+    }
+
+    int rc = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (rc == SOCKET_ERROR) {
+        if (WSAGetLastError() != WSAEWOULDBLOCK) {
+            errOut = "Сервер " + host + ":" + std::to_string(port) + " недоступен (выключен или порт закрыт).";
+            return false;
+        }
+        fd_set wfds;
+        fd_set efds;
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        FD_SET(s, &wfds);
+        FD_SET(s, &efds);
+        timeval tv {};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        int sel = select(0, nullptr, &wfds, &efds, &tv);
+        if (sel <= 0 || FD_ISSET(s, &efds)) {
+            errOut = "Сервер " + host + ":" + std::to_string(port) + " недоступен (выключен или порт закрыт).";
+            return false;
+        }
+        int soErr = 0;
+        int soLen = sizeof(soErr);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen) != 0 || soErr != 0) {
+            errOut = "Сервер " + host + ":" + std::to_string(port) + " недоступен (выключен или порт закрыт).";
+            return false;
+        }
+    }
+
+    nonBlocking = 0;
+    ioctlsocket(s, FIONBIO, &nonBlocking);
+    DWORD rwTimeout = 2000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rwTimeout), sizeof(rwTimeout));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rwTimeout), sizeof(rwTimeout));
+
+    char pingByte = 'P';
+    if (send(s, &pingByte, 1, 0) != 1) {
+        errOut = "Сервер " + host + ":" + std::to_string(port) + " недоступен (выключен или порт закрыт).";
+        return false;
+    }
+    char reply = 0;
+    if (recv(s, &reply, 1, 0) != 1 || reply != 'P') {
+        errOut = "Сервер " + host + ":" + std::to_string(port) + " не ответил как BeamMP-Server.";
+        return false;
+    }
+    return true;
+#else
+    (void)host;
+    (void)port;
+    (void)errOut;
+    (void)timeoutMs;
+    return true;
+#endif
+}
 
 void SetUiStatus(const std::string& msg, bool isError) {
     std::lock_guard lock(gUiStatusMutex);
@@ -148,33 +240,56 @@ bool ValidateNickname(const std::string& nick, std::string& errOut) {
 }
 
 bool IsAutoJoinPending() {
+    if (gProbingServer.load()) {
+        return true;
+    }
     std::lock_guard lock(gAutoJoinMutex);
     return gAutoJoin.pending;
 }
 
 void RequestAutoJoin(const std::string& ip, int port, const std::string& password) {
-    ServerPassword = password;
-    SetUlStatus("Ulstart");
     {
         std::lock_guard lock(gAutoJoinMutex);
-        gAutoJoin.ip = ip;
-        gAutoJoin.port = port;
-        gAutoJoin.password = password;
-        gAutoJoin.pending = true;
+        gAutoJoin.pending = false;
     }
-    if (CoreGameConnected.load() && CoreSocket != -1) {
+    const uint64_t myGen = ++gJoinGen;
+    gProbingServer = true;
+    SetUlStatus("Ulstart");
+    SetUiStatus("Проверка сервера " + ip + ":" + std::to_string(port) + "...");
+
+    std::thread([ip, port, password, myGen]() {
+        std::string probeErr;
+        const bool ok = ProbeServerReachable(ip, port, probeErr, 2500);
+        if (gJoinGen.load() != myGen) {
+            return;
+        }
+        if (!ok) {
+            gProbingServer = false;
+            warn("Pre-check failed for " + ip + ":" + std::to_string(port) + ": " + probeErr);
+            SetUiStatus(probeErr, true);
+            return;
+        }
+
+        ServerPassword = password;
+        if (CoreGameConnected.load() && CoreSocket != -1) {
+            gProbingServer = false;
+            nlohmann::json j = { { "ip", ip }, { "port", port } };
+            SetUiStatus("Подключение к " + ip + ":" + std::to_string(port) + "...");
+            CoreSend("J" + j.dump());
+            return;
+        }
+
         {
             std::lock_guard lock(gAutoJoinMutex);
-            gAutoJoin.pending = false;
+            gAutoJoin.ip = ip;
+            gAutoJoin.port = port;
+            gAutoJoin.password = password;
+            gAutoJoin.pending = true;
         }
-        nlohmann::json j = { { "ip", ip }, { "port", port } };
-        SetUiStatus("Подключение к " + ip + ":" + std::to_string(port) + "...");
-        CoreSend("J" + j.dump());
-        return;
-    }
-    SetUiStatus("Ожидание запуска BeamNG.drive...");
-    if (!GameRunning.load() && !options.no_launch) {
-        std::thread([]() {
+        gProbingServer = false;
+        SetUiStatus("Сервер онлайн — запуск BeamNG.drive...");
+
+        if (!GameRunning.load() && !options.no_launch) {
             auto gameDir = GetGameDir();
             if (gameDir.empty()) {
                 CancelAutoJoin();
@@ -183,11 +298,13 @@ void RequestAutoJoin(const std::string& ip, int port, const std::string& passwor
             }
             PreGame(gameDir);
             InitGame(gameDir);
-        }).detach();
-    }
+        }
+    }).detach();
 }
 
 void CancelAutoJoin() {
+    ++gJoinGen;
+    gProbingServer = false;
     {
         std::lock_guard lock(gAutoJoinMutex);
         gAutoJoin.pending = false;

@@ -285,11 +285,11 @@ int RunLauncherGui() {
     ::RegisterClassExW(&wc);
 
     int winW = static_cast<int>(540.0f * dpiScale);
-    int winH = static_cast<int>(410.0f * dpiScale);
+    int winH = static_cast<int>(460.0f * dpiScale);
     int posX = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
     int posY = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
 
-    std::wstring title = L"BeamMP Launcher v0.2.1";
+    std::wstring title = L"BeamMP Launcher v0.2.2";
     HWND hwnd = ::CreateWindowW(
         wc.lpszClassName, title.c_str(),
         WS_OVERLAPPEDWINDOW,
@@ -440,10 +440,12 @@ int RunLauncherGui() {
                     if (AccentButton("Подключиться", ImVec2(145.0f * dpiScale, 0))) {
                         std::string nickErr;
                         std::string ipStr = TrimAscii(ipBuf);
+                        if (ipStr.empty()) {
+                            ipStr = "127.0.0.1";
+                            CopyToBuf(ipBuf, sizeof(ipBuf), ipStr);
+                        }
                         if (!ValidateNickname(ConfiguredNickname, nickErr)) {
                             connectErr = nickErr + " (проверьте вкладку «Настройки»)";
-                        } else if (ipStr.empty()) {
-                            connectErr = "Введите IP или домен сервера.";
                         } else if (portVal < 1 || portVal > 65535) {
                             connectErr = "Порт должен быть от 1 до 65535.";
                         } else {
@@ -466,8 +468,10 @@ int RunLauncherGui() {
                 if (ImGui::Button("В избранное", ImVec2(130.0f * dpiScale, 0))) {
                     std::string ipStr = TrimAscii(ipBuf);
                     if (ipStr.empty()) {
-                        connectErr = "Введите IP, чтобы добавить в избранное.";
-                    } else if (portVal < 1 || portVal > 65535) {
+                        ipStr = "127.0.0.1";
+                        CopyToBuf(ipBuf, sizeof(ipBuf), ipStr);
+                    }
+                    if (portVal < 1 || portVal > 65535) {
                         connectErr = "Порт должен быть от 1 до 65535.";
                     } else {
                         connectErr.clear();
