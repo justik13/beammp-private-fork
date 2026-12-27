@@ -34,20 +34,22 @@ typedef struct {
     uint8_t reserved;
     uint16_t senderRttMs;
 } BinaryPosPacket;
+typedef struct {
+    uint8_t code;
+    uint64_t clientMs;
+    uint16_t selfPing;
+} TimeSyncReqPacket;
 #pragma pack(pop)
 ]]
 
 assert(ffi.sizeof("BinaryPosPacket") == 84, "BinaryPosPacket size mismatch")
+assert(ffi.sizeof("TimeSyncReqPacket") == 11, "TimeSyncReqPacket size mismatch")
 
 local PKT_SIZE = 84
 local sendPkt = ffi.new("BinaryPosPacket")
 local recvPkt = ffi.new("BinaryPosPacket")
-local recvPktBytes = ffi.cast("uint8_t*", recvPkt)
-local timeReqBuf = ffi.new("uint8_t[11]")
-local timeReqBytes = ffi.cast("uint8_t*", timeReqBuf)
+local timeReqPkt = ffi.new("TimeSyncReqPacket")
 local timeRespBuf = ffi.new("uint64_t[2]")
-local timeReqTsBuf = ffi.new("uint64_t[1]")
-local timeReqRttBuf = ffi.new("uint16_t[1]")
 
 local targetGameSpeed = 1
 local actualSimSpeed = 1
@@ -111,12 +113,10 @@ end
 local function sendTimeSyncRequest()
 	if not MPGameNetwork or not MPGameNetwork.launcherConnected() then return end
 	local tMs = math.floor(nowMs())
-	timeReqBuf[0] = 116 -- 't'
-	timeReqTsBuf[0] = tMs
-	ffi.copy(timeReqBytes + 1, timeReqTsBuf, 8)
-	timeReqRttBuf[0] = math.floor(clamp(clockRttMs, 0, 65535))
-	ffi.copy(timeReqBytes + 9, timeReqRttBuf, 2)
-	MPGameNetwork.send(ffi.string(timeReqBuf, 11))
+	timeReqPkt.code = 116 -- 't'
+	timeReqPkt.clientMs = tMs
+	timeReqPkt.selfPing = math.floor(clamp(clockRttMs, 0, 65535))
+	MPGameNetwork.send(ffi.string(timeReqPkt, 11))
 end
 
 local function handleTimeSync(data)
@@ -306,8 +306,7 @@ end
 
 local function handleBinaryPos(rawData)
 	if #rawData ~= (PKT_SIZE - 1) then return end
-	recvPktBytes[0] = 90 -- 'Z'
-	ffi.copy(recvPktBytes + 1, rawData, PKT_SIZE - 1)
+	ffi.copy(recvPkt, "Z" .. rawData, PKT_SIZE)
 
 	local pid = tonumber(recvPkt.pid)
 	local vid = tonumber(recvPkt.vid)

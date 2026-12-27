@@ -18,7 +18,7 @@
 #include "ReleaseTag.h"
 #endif
 #ifndef LAUNCHER_RELEASE_TAG
-#define LAUNCHER_RELEASE_TAG "v1.1.4"
+#define LAUNCHER_RELEASE_TAG "v1.1.5"
 #endif
 #if defined(_WIN32)
 #include "Utils.h"
