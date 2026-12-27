@@ -81,15 +81,13 @@ public:
     static inline struct Settings Settings { };
 
     static std::vector<std::string> GetBackendUrlsInOrder() {
-        return {
-            "https://backend.beammp.com",
-        };
+        return {};
     }
 
-    static std::string GetServerCheckUrl() { return "https://check.beammp.com"; }
+    static std::string GetServerCheckUrl() { return ""; }
 
-    static std::string GetBackendUrlForAuth() { return "https://auth.beammp.com"; }
-    static std::string GetBackendUrlForSocketIO() { return "https://backend.beammp.com"; }
+    static std::string GetBackendUrlForAuth() { return ""; }
+    static std::string GetBackendUrlForSocketIO() { return ""; }
     static void CheckForUpdates();
     static std::array<uint8_t, 3> VersionStrToInts(const std::string& str);
     static bool IsOutdated(const Version& Current, const Version& Newest);
@@ -161,7 +159,7 @@ void RegisterThread(const std::string& str);
     // we would like the full function signature 'void a::foo() const'
     // on windows this is __FUNCSIG__, on GCC it's __PRETTY_FUNCTION__,
     // feel free to add more
-    #if defined(WIN32)
+    #if defined(_WIN32)
         #define _function_name std::string(__FUNCSIG__)
     #elif defined(__unix) || defined(__unix__)
         #define _function_name std::string(__PRETTY_FUNCTION__)

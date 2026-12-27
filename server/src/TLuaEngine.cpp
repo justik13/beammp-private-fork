@@ -1200,7 +1200,7 @@ void TLuaEngine::StateThreadData::operator()() {
                             mPaths.pop();
                             PathAdditions << ";" << (Path / "?.lua").string();
                             PathAdditions << ";" << (Path / "lua/?.lua").string();
-#if WIN32
+#ifdef _WIN32
                             CPathAdditions << ";" << (Path / "?.dll").string();
                             CPathAdditions << ";" << (Path / "lib/?.dll").string();
 #else // unix
