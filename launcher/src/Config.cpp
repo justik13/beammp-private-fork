@@ -19,6 +19,9 @@ std::string ConfiguredNickname = "Player";
 std::string ServerPassword = "";
 std::string UpdateRepo = "justik13/beammp-private-fork";
 bool AutoUpdate = false;
+std::vector<Bookmark> Bookmarks;
+std::string LastConnectIP = "";
+int LastConnectPort = 30814;
 std::filesystem::path CachingDirectory = std::filesystem::path("./Resources");
 bool deleteDuplicateMods = false;
 
@@ -67,7 +70,74 @@ void ParseConfig(const nlohmann::json& d) {
     if (d.contains(("DeleteDuplicateMods")) && d["DeleteDuplicateMods"].is_boolean()) {
         deleteDuplicateMods = d["DeleteDuplicateMods"].get<bool>();
     }
+    if (d.contains("LastIP") && d["LastIP"].is_string()) {
+        LastConnectIP = d["LastIP"].get<std::string>();
+    }
+    if (d.contains("LastPort") && d["LastPort"].is_number_integer()) {
+        int lp = d["LastPort"].get<int>();
+        if (lp >= 1 && lp <= 65535) {
+            LastConnectPort = lp;
+        }
+    }
+    Bookmarks.clear();
+    if (d.contains("Bookmarks") && d["Bookmarks"].is_array()) {
+        for (const auto& entry : d["Bookmarks"]) {
+            if (!entry.is_object() || !entry.contains("ip") || !entry["ip"].is_string()) {
+                continue;
+            }
+            Bookmark bm;
+            bm.ip = entry["ip"].get<std::string>();
+            if (bm.ip.empty()) {
+                continue;
+            }
+            if (entry.contains("port") && entry["port"].is_number_integer()) {
+                int bp = entry["port"].get<int>();
+                if (bp >= 1 && bp <= 65535) {
+                    bm.port = bp;
+                }
+            }
+            if (entry.contains("password") && entry["password"].is_string()) {
+                bm.password = entry["password"].get<std::string>();
+            }
+            Bookmarks.push_back(std::move(bm));
+        }
+    }
+}
 
+bool ConfigSave() {
+    auto resU8 = CachingDirectory.u8string();
+    std::string resUtf8(resU8.begin(), resU8.end());
+    nlohmann::json bmArr = nlohmann::json::array();
+    for (const auto& bm : Bookmarks) {
+        bmArr.push_back({
+            { "ip", bm.ip },
+            { "port", bm.port },
+            { "password", bm.password }
+        });
+    }
+    nlohmann::json d = {
+        { "Port", options.port },
+        { "Nickname", ConfiguredNickname },
+        { "ServerPassword", ServerPassword },
+        { "AutoUpdate", AutoUpdate },
+        { "UpdateRepo", UpdateRepo },
+        { "Build", Branch.empty() ? "Default" : Branch },
+        { "CachingDirectory", resUtf8.empty() ? "./Resources" : resUtf8 },
+        { "LastIP", LastConnectIP },
+        { "LastPort", LastConnectPort },
+        { "Bookmarks", bmArr }
+    };
+    if (deleteDuplicateMods) {
+        d["DeleteDuplicateMods"] = true;
+    }
+    std::ofstream cfg("Launcher.cfg", std::ios::trunc);
+    if (!cfg.is_open()) {
+        error("Failed to write Launcher.cfg!");
+        return false;
+    }
+    cfg << d.dump(4) << "\n";
+    cfg.flush();
+    return cfg.good();
 }
 
 void ConfigInit() {
@@ -80,27 +150,14 @@ void ConfigInit() {
             cfg.close();
             nlohmann::json d = nlohmann::json::parse(Buffer, nullptr, false);
             if (d.is_discarded()) {
-                fatal("Config failed to parse make sure it's valid JSON!");
+                error("Launcher.cfg failed to parse; using defaults.");
+                return;
             }
             ParseConfig(d);
-        } else
-            fatal("Failed to open Launcher.cfg!");
-    } else {
-        std::ofstream cfg("Launcher.cfg");
-        if (cfg.is_open()) {
-            cfg <<
-                R"({
-    "Port": 4444,
-    "Nickname": "Player",
-    "ServerPassword": "",
-    "AutoUpdate": false,
-    "UpdateRepo": "justik13/beammp-private-fork",
-    "Build": "Default",
-    "CachingDirectory": "./Resources"
-})";
-            cfg.close();
         } else {
-            fatal("Failed to write config on disk!");
+            error("Failed to open Launcher.cfg; using defaults.");
         }
+    } else {
+        ConfigSave();
     }
 }

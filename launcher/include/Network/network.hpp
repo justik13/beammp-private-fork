@@ -6,8 +6,16 @@
 
 
 #pragma once
+#include <atomic>
 #include <filesystem>
 #include <string>
+#include <vector>
+
+struct Bookmark {
+    std::string ip;
+    int port = 30814;
+    std::string password;
+};
 
 #ifdef __linux__
 #include "linuxfixes.h"
@@ -42,7 +50,19 @@ extern std::string ConfiguredNickname;
 extern std::string ServerPassword;
 extern std::string UpdateRepo;
 extern bool AutoUpdate;
+extern std::vector<Bookmark> Bookmarks;
+extern std::string LastConnectIP;
+extern int LastConnectPort;
+extern std::atomic<bool> GameRunning;
+extern std::atomic<bool> CoreGameConnected;
 extern std::string magic;
+bool ConfigSave();
+void RequestAutoJoin(const std::string& ip, int port, const std::string& password);
+void CancelAutoJoin();
+bool IsAutoJoinPending();
+void SetUiStatus(const std::string& msg, bool isError = false);
+std::string GetUiStatus(bool& isErrorOut);
+bool ValidateNickname(const std::string& nick, std::string& errOut);
 int KillSocket(uint64_t Dead);
 void UUl(const std::string& R);
 void UDPSend(std::string Data);

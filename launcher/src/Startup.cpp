@@ -132,9 +132,11 @@ void ReLaunch() {
         Arg += L" ";
     }
     info("Relaunch!");
-    system("cls");
+    if (HWND con = GetConsoleWindow()) {
+        system("cls");
+        ShowWindow(con, 0);
+    }
     ShellExecuteW(nullptr, L"runas", (GetBP() / GetEN()).c_str(), Arg.c_str(), nullptr, SW_SHOWNORMAL);
-    ShowWindow(GetConsoleWindow(), 0);
     std::this_thread::sleep_for(std::chrono::seconds(1));
     exit(1);
 }
@@ -146,7 +148,9 @@ void URelaunch() {
     }
     fs::path ExePath = options.executable_name.empty() ? (GetBP() / GetEN()) : fs::absolute(Utils::ToWString(options.executable_name));
     ShellExecuteW(nullptr, L"open", ExePath.c_str(), Arg.c_str(), nullptr, SW_SHOWNORMAL);
-    ShowWindow(GetConsoleWindow(), 0);
+    if (HWND con = GetConsoleWindow()) {
+        ShowWindow(con, 0);
+    }
     std::this_thread::sleep_for(std::chrono::seconds(1));
     exit(0);
 }
@@ -352,9 +356,11 @@ void LinuxPatch() {
 #if defined(_WIN32)
 
 void InitLauncher() {
-    SetConsoleTitleA(("BeamMP Private Fork Launcher v" + std::string(GetVer()) + GetPatch()).c_str());
-    SetConsoleOutputCP(CP_UTF8);
-    _setmode(_fileno(stdout), _O_U8TEXT);
+    if (GetConsoleWindow() != nullptr) {
+        SetConsoleTitleA(("BeamMP Private Fork Launcher v" + std::string(GetVer()) + GetPatch()).c_str());
+        SetConsoleOutputCP(CP_UTF8);
+        _setmode(_fileno(stdout), _O_U8TEXT);
+    }
     debug("Launcher Version : " + GetVer() + GetPatch());
     LinuxPatch();
     CheckLocalKey();
@@ -388,7 +394,9 @@ void CheckMP(const beammp_fs_string& Path) {
             }
         }
     } catch (...) {
-        fatal("We were unable to clean the multiplayer mods folder! Is the game still running or do you have something open in that folder?");
+        std::string msg = "Не удалось очистить папку mods/multiplayer! Закройте игру, если она запущена.";
+        error(msg);
+        SetUiStatus(msg, true);
     }
 }
 
@@ -436,7 +444,8 @@ void PreGame(const beammp_fs_string& GamePath) {
             }
             EnableMP();
         } catch (std::exception& e) {
-            fatal(e.what());
+            error(e.what());
+            SetUiStatus(e.what(), true);
         }
 #if defined(_WIN32)
         fs::path LocalZip = GetBP() / LR"(BeamMP.zip)";

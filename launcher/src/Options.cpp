@@ -81,6 +81,8 @@ void InitOptions(int argc, const char *argv[], Options &options) {
             options.no_update = true;
         } else if (argument == "--no-launch") {
             options.no_launch = true;
+        } else if (argument == "--console") {
+            options.show_console = true;
         } else if (argument == "--dev") {
             options.verbose = true;
             options.no_download = true;
@@ -106,6 +108,7 @@ void InitOptions(int argc, const char *argv[], Options &options) {
                 "\t--no-download        Skip downloading and installing the BeamMP Lua mod\n"
                 "\t--no-update          Skip applying launcher updates (you must update manually)\n"
                 "\t--no-launch          Skip launching the game (you must launch the game manually)\n"
+                "\t--console            Open a debug console window alongside the GUI\n"
                 "\t--dev                Developer mode, same as --verbose --no-download --no-launch --no-update\n"
                 "\t--user-path <path>   Path to BeamNG's User Path\n"
                 "\t--game <args...>     Passes ALL following arguments to the game, see also `--`\n"

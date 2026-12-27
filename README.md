@@ -6,7 +6,11 @@
 
 - **Полная независимость от бэкенда BeamMP:**
   - `server/`: убраны обязательный `AuthKey`, heartbeat и запросы к `backend.beammp.com` / `auth.beammp.com` (`/pkToUser`). Вместо них — простой вход по нику (валидация длины и спецсимволов) + опциональный `Password` в `ServerConfig.toml`.
-  - `launcher/`: убраны логин через `auth.beammp.com`, `CheckLocalKey()`, автообновление, `CheckName()` (переименование exe) и `CheckThumbprint()`. Ник и пароль задаются в `Launcher.cfg`. Локальный `BeamMP.zip` рядом с лаунчером автоматически копируется в `mods/multiplayer/BeamMP.zip` (с проверкой SHA-256). Убран `abort()` при пакете `Zp > 500` байт (теперь только предупреждение при `> 1400` байт).
+  - `launcher/`: минимальный **GUI-лаунчер на Dear ImGui + DirectX 11** (`BeamMP-Launcher.exe`, без консоли; `--console` для отладки):
+    - вкладка **«Подключение»** — Direct Connect (`IP`, `Порт`, `Пароль`) + **«Избранное»** (закладки, сохраняются в `Launcher.cfg`);
+    - вкладка **«Настройки»** — `Никнейм` (валидация `1–32` без `:,;`), `Папка модов` (диалог выбора и открытие в Проводнике), галочка `Автообновление`, сохранение `Launcher.cfg` и открытие `Launcher.log`;
+    - при клике **«Подключиться»** открывается стандартное стартовое меню `BeamNG.drive.exe` (выбор DX11/DX12/Vulkan как обычно), после чего лаунчер шлёт пакет автоподключения `'J'` и игра сама заходит на сервер; закрытие игры не закрывает лаунчер.
+  - Убраны логин через `auth.beammp.com`, `CheckLocalKey()`, старое автообновление, `CheckName()` (переименование exe) и `CheckThumbprint()`. Локальный `BeamMP.zip` рядом с лаунчером автоматически копируется в `mods/multiplayer/BeamMP.zip` (с проверкой SHA-256). Убран `abort()` при пакете `Zp > 500` байт (теперь только предупреждение при `> 1400` байт).
 - **0 МБ тяжёлых модов на VPS (строгий манифест `mods.json`):**
   - `server/src/TResourceManager.cpp` поддерживает записи `mods.json` с `"external": true` / `"protected": true` **без физических `.zip`-файлов на диске сервера**.
   - Клиенты держат `.zip`-архивы локально в папке `Resources/` рядом с лаунчером. При заходе лаунчер сверяет SHA-256 каждого мода; если архив отсутствует или устарел — выводит точное имя файла и ожидаемый хэш.
@@ -85,19 +89,22 @@ BeamMP-Private/
 └── Resources/            (сюда друзья закидывают полученные от вас .zip моды)
 ```
 
-Пример `Launcher.cfg` (можно скопировать [templates/Launcher.example.cfg](templates/Launcher.example.cfg)):
+Пример `Launcher.cfg` (обычно создавать вручную не нужно — всё правится в GUI-лаунчере; шаблон [templates/Launcher.example.cfg](templates/Launcher.example.cfg)):
 ```json
 {
     "Port": 4444,
-    "Nickname": "FriendNick",
-    "ServerPassword": "ваш_пароль_или_пусто",
+    "Nickname": "Player",
+    "ServerPassword": "",
     "AutoUpdate": true,
     "UpdateRepo": "justik13/beammp-private-fork",
     "Build": "Default",
-    "CachingDirectory": "./Resources"
+    "CachingDirectory": "./Resources",
+    "LastIP": "",
+    "LastPort": 30814,
+    "Bookmarks": []
 }
 ```
-Запуск: открыть `BeamMP-Launcher.exe`, в игре **Multiplayer → Direct Connect → `<IP_VPS>:30814`**.
+Запуск: открыть `BeamMP-Launcher.exe`, ввести IP/порт/пароль (или выбрать закладку) и нажать **«Подключиться»**. Откроется стандартное меню запуска `BeamNG.drive.exe` (выбор DX11/DX12/Vulkan), после чего игра автоматически зайдёт на сервер.
 
 ## Сборка
 

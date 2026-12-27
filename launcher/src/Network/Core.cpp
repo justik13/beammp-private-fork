@@ -50,6 +50,122 @@ bool ModLoaded;
 int ping = -1;
 SOCKET CoreSocket = -1;
 signed char confirmed = -1;
+std::atomic<bool> CoreGameConnected { false };
+
+static std::mutex gUiStatusMutex;
+static std::string gUiStatus = "Готов";
+static bool gUiStatusErr = false;
+
+static std::mutex gAutoJoinMutex;
+struct PendingAutoJoinState {
+    bool pending = false;
+    std::string ip;
+    int port = 30814;
+    std::string password;
+};
+static PendingAutoJoinState gAutoJoin;
+
+void SetUiStatus(const std::string& msg, bool isError) {
+    std::lock_guard lock(gUiStatusMutex);
+    gUiStatus = msg;
+    gUiStatusErr = isError;
+}
+
+std::string GetUiStatus(bool& isErrorOut) {
+    if (UlStatus.rfind("UlDisconnected: ", 0) == 0) {
+        isErrorOut = true;
+        return UlStatus.substr(16);
+    }
+    if (UlStatus.rfind("UlDownloading Resource ", 0) == 0) {
+        isErrorOut = false;
+        return "Загрузка: " + UlStatus.substr(23);
+    }
+    if (UlStatus.rfind("UlLoading Resource ", 0) == 0) {
+        isErrorOut = false;
+        return "Проверка мода: " + UlStatus.substr(19);
+    }
+    if (UlStatus == "Uldone") {
+        isErrorOut = false;
+        return "В игре";
+    }
+    std::lock_guard lock(gUiStatusMutex);
+    isErrorOut = gUiStatusErr;
+    return gUiStatus;
+}
+
+bool ValidateNickname(const std::string& nick, std::string& errOut) {
+    auto first = nick.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        errOut = "Длина никнейма: от 1 до 32 символов";
+        return false;
+    }
+    auto last = nick.find_last_not_of(" \t\r\n");
+    std::string trimmed = nick.substr(first, last - first + 1);
+    if (trimmed.empty() || trimmed.size() > 32) {
+        errOut = "Длина никнейма: от 1 до 32 символов";
+        return false;
+    }
+    for (unsigned char ch : trimmed) {
+        if (ch < 0x20 || ch == 0x7F || ch == ':' || ch == ',' || ch == ';') {
+            errOut = "Запрещены символы :, ; и запятая";
+            return false;
+        }
+    }
+    errOut.clear();
+    return true;
+}
+
+bool IsAutoJoinPending() {
+    std::lock_guard lock(gAutoJoinMutex);
+    return gAutoJoin.pending;
+}
+
+void RequestAutoJoin(const std::string& ip, int port, const std::string& password) {
+    ServerPassword = password;
+    UlStatus = "Ulstart";
+    {
+        std::lock_guard lock(gAutoJoinMutex);
+        gAutoJoin.ip = ip;
+        gAutoJoin.port = port;
+        gAutoJoin.password = password;
+        gAutoJoin.pending = true;
+    }
+    if (CoreGameConnected.load() && CoreSocket != -1) {
+        {
+            std::lock_guard lock(gAutoJoinMutex);
+            gAutoJoin.pending = false;
+        }
+        nlohmann::json j = { { "ip", ip }, { "port", port } };
+        SetUiStatus("Подключение к " + ip + ":" + std::to_string(port) + "...");
+        CoreSend("J" + j.dump());
+        return;
+    }
+    SetUiStatus("Ожидание запуска BeamNG.drive...");
+    if (!GameRunning.load() && !options.no_launch) {
+        std::thread([]() {
+            auto gameDir = GetGameDir();
+            if (gameDir.empty()) {
+                CancelAutoJoin();
+                SetUiStatus("Не найдена папка игры BeamNG.drive", true);
+                return;
+            }
+            PreGame(gameDir);
+            InitGame(gameDir);
+        }).detach();
+    }
+}
+
+void CancelAutoJoin() {
+    {
+        std::lock_guard lock(gAutoJoinMutex);
+        gAutoJoin.pending = false;
+    }
+    NetReset();
+    Terminate = true;
+    TCPTerminate = true;
+    ping = -1;
+    SetUiStatus("Отключено");
+}
 
 bool SecurityWarning() {
     confirmed = -1;
@@ -293,7 +409,11 @@ void Parse(std::string Data, SOCKET CSocket) {
         }
         if (SubCode == 'G') {
             debug("Closing via 'G' packet");
-            exit(2);
+            NetReset();
+            Terminate = true;
+            TCPTerminate = true;
+            ping = -1;
+            SetUiStatus("Игра закрыта");
         }
         Data.clear();
         break;
@@ -321,7 +441,27 @@ void Parse(std::string Data, SOCKET CSocket) {
             if (UserID != -1) {
                 Auth["id"] = UserID;
             }
-            Data = "N" + Auth.dump();
+            CoreSend("N" + Auth.dump());
+            Data.clear();
+
+            std::string joinIp;
+            int joinPort = 0;
+            bool doJoin = false;
+            {
+                std::lock_guard lock(gAutoJoinMutex);
+                if (gAutoJoin.pending) {
+                    joinIp = gAutoJoin.ip;
+                    joinPort = gAutoJoin.port;
+                    ServerPassword = gAutoJoin.password;
+                    gAutoJoin.pending = false;
+                    doJoin = true;
+                }
+            }
+            if (doJoin) {
+                nlohmann::json j = { { "ip", joinIp }, { "port", joinPort } };
+                SetUiStatus("Автоподключение к " + joinIp + ":" + std::to_string(joinPort) + "...");
+                CoreSend("J" + j.dump());
+            }
         } else {
             futures.push_back(std::async(std::launch::async, [data = std::move(Data)]() {
                 CoreSend("N" + Login(data.substr(data.find(':') + 1)));
@@ -358,6 +498,7 @@ void Parse(std::string Data, SOCKET CSocket) {
 }
 void GameHandler(SOCKET Client) {
     CoreSocket = Client;
+    CoreGameConnected = true;
     std::vector<char> data{};
     int Temp;
     char Header[10] = { 0 };
@@ -371,8 +512,11 @@ void GameHandler(SOCKET Client) {
         }
     } while (true);
     debug("(Core) Connection closing");
+    CoreGameConnected = false;
+    CoreSocket = -1;
     NetReset();
     KillSocket(Client);
+    SetUiStatus("Игра отключилась");
 }
 void localRes() {
     MStatus = " ";

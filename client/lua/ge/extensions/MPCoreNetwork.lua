@@ -62,6 +62,8 @@ local updateUiTimer = 0
 local heartbeatTimer = 0
 local reconnectTimer = 0
 local reconnectAttempt = 0
+local pendingAutoJoin = nil
+local autoJoinDelay = 0
 
 -- AA============= VARIABLES =============AA
 
@@ -157,6 +159,7 @@ local function disconnectLauncher(reconnect)
 		launcherConnected = false
 		isGoingMpSession = false
 		socketPartialData = nil
+		pendingAutoJoin = nil
 	end
 	if reconnect then connectToLauncher() end
 end
@@ -489,6 +492,7 @@ local function leaveServer(goBack)
 	currentServer = nil
 	status = "" -- Reset status
 	updateUiTimer = 0
+	pendingAutoJoin = nil
 	UI.updateLoading("")
 	UI.clearPauseMenuModButtons()
 	if ui_topBar then
@@ -580,6 +584,17 @@ end
 -- @param params string The parameters received for auto join confirmation.
 -- @usage MPCoreNetwork.promptAutoJoin(`...`)
 local function promptAutoJoin(params)
+	local info = jsonDecode(params)
+	if info and info.ip and info.port then
+		pendingAutoJoin = {
+			ip = tostring(info.ip),
+			port = tonumber(info.port)
+		}
+		-- Wait briefly on cold boot so UI/levels finish initializing; connect almost immediately if already in session
+		autoJoinDelay = isMpSession and 0.1 or 1.0
+		log('I', 'promptAutoJoin', 'Scheduled auto-join to ' .. pendingAutoJoin.ip .. ':' .. tostring(pendingAutoJoin.port))
+		return
+	end
 	UI.promptAutoJoinConfirmation(params)
 end
 
@@ -668,6 +683,14 @@ local function onUpdate(dt)
 				else
 					HandleNetwork[code](data)
 				end
+			end
+		end
+		if pendingAutoJoin and loggedIn and not isGoingMpSession then
+			autoJoinDelay = autoJoinDelay - dt
+			if autoJoinDelay <= 0 then
+				local target = pendingAutoJoin
+				pendingAutoJoin = nil
+				connectToServer(target.ip, target.port, target.ip .. ':' .. tostring(target.port), true)
 			end
 		end
 		--================================ SECONDS TIMER ================================

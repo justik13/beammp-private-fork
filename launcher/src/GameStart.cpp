@@ -18,15 +18,18 @@
 #endif
 
 #include "Logger.h"
+#include "Network/network.hpp"
 #include "Options.h"
 #include "Startup.h"
 #include <Security/Init.h>
+#include <atomic>
 #include <filesystem>
 #include <thread>
 
 #include <fstream>
 
 unsigned long GamePID = 0;
+std::atomic<bool> GameRunning { false };
 #if defined(_WIN32)
 std::wstring QueryKey(HKEY hKey, int ID);
 std::filesystem::path GetGamePath() {
@@ -160,32 +163,42 @@ void StartGame(std::wstring Dir) {
         gameArgs += Utils::ToWString(options.game_arguments[i]);
     }
 
-    debug(L"BeamNG executable path: " + Dir);
+    std::wstring cmdLine = L"\"" + Dir + L"\"" + gameArgs;
+    debug(L"BeamNG command line: " + cmdLine);
 
-    bSuccess = CreateProcessW(nullptr, (wchar_t*)(Dir + gameArgs).c_str(), nullptr, nullptr, TRUE, 0, nullptr, BaseDir.c_str(), &si, &pi);
+    bSuccess = CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr, BaseDir.c_str(), &si, &pi);
     if (bSuccess) {
         info("Game Launched!");
         GamePID = pi.dwProcessId;
+        GameRunning = true;
+        SetUiStatus("Запущено меню BeamNG.drive...");
         WaitForSingleObject(pi.hProcess, INFINITE);
-        error("Game Closed! launcher closing soon");
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        GameRunning = false;
+        GamePID = 0;
+        UlStatus = "Ulstart";
+        info("Game Closed!");
+        SetUiStatus("Игра закрыта");
     } else {
+        GameRunning = false;
         std::string err = "";
 
         DWORD dw = GetLastError();
-        LPVOID lpErrorMsgBuffer;
+        char* lpErrorMsgBuffer = nullptr;
 
-        if (FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, dw,
-                MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPTSTR)&lpErrorMsgBuffer, 0, nullptr)
+        if (FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, dw,
+                MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), reinterpret_cast<LPSTR>(&lpErrorMsgBuffer), 0, nullptr)
             == 0) {
             err = "Unknown error code: " + std::to_string(dw);
         } else {
-            err = "Error " + std::to_string(dw) + ": " + (char*)lpErrorMsgBuffer;
+            err = "Error " + std::to_string(dw) + ": " + std::string(lpErrorMsgBuffer);
+            LocalFree(lpErrorMsgBuffer);
         }
 
-        error("Failed to Launch the game! launcher closing soon. " + err);
+        error("Failed to Launch the game! " + err);
+        SetUiStatus("Не удалось запустить BeamNG.drive: " + err, true);
     }
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-    exit(2);
 }
 #elif defined(__linux__)
 void StartGame(std::string Dir) {
@@ -231,7 +244,7 @@ void StartGame(std::string Dir) {
 #endif
 
 void InitGame(const beammp_fs_string& Dir) {
-    if (!options.no_launch) {
+    if (!options.no_launch && !GameRunning.load()) {
         std::thread Game(StartGame, Dir);
         Game.detach();
     }
