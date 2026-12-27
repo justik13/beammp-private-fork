@@ -10,6 +10,13 @@
 #include <thread>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
 #include <ws2tcpip.h>
 #elif defined(__linux__)
 #include "linuxfixes.h"
@@ -28,20 +35,53 @@
 #include <mutex>
 #include <string>
 
-std::atomic<uint64_t> UDPSock { static_cast<uint64_t>(-1) };
+std::atomic<uint64_t> UDPSock { static_cast<uint64_t>(INVALID_SOCKET) };
 sockaddr_in* ToServer = nullptr;
 
 std::mutex UDPSendMutex;
+static std::mutex gMagicThreadMutex;
+static std::thread gMagicThread;
+static std::atomic<bool> gUdpLoopActive { false };
+static std::atomic<bool> gMagicSending { false };
+
+void TriggerMagicSend() {
+    if (!gUdpLoopActive.load() || Terminate.load()) {
+        return;
+    }
+    if (gMagicSending.exchange(true)) {
+        return;
+    }
+    std::lock_guard lock(gMagicThreadMutex);
+    if (gMagicThread.joinable()) {
+        gMagicThread.join();
+    }
+    gMagicThread = std::thread([]() {
+        for (int i = 0; i < 10 && !Terminate.load(); ++i) {
+            std::string m = GetMagic();
+            if (m.empty()) {
+                break;
+            }
+            UDPSend(m);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        gMagicSending.store(false);
+    });
+}
 
 void UDPSend(std::string Data) {
     std::scoped_lock lock(UDPSendMutex);
     int cid = ClientID.load();
     SOCKET sock = static_cast<SOCKET>(UDPSock.load());
-    if (cid == -1 || sock == static_cast<SOCKET>(-1) || ToServer == nullptr)
+    if (cid == -1 || sock == INVALID_SOCKET || ToServer == nullptr)
         return;
     if (Data.length() > 400) {
-        auto res = Comp(std::span<char>(Data.data(), Data.size()));
-        Data = "ABG:" + std::string(res.data(), res.size());
+        try {
+            auto res = Comp(std::span<const char>(Data.data(), Data.size()));
+            Data = "ABG:" + std::string(res.data(), res.size());
+        } catch (const std::exception& e) {
+            error(std::string("UDPSend compression failed: ") + e.what());
+            return;
+        }
     }
     std::string Packet = char(cid + 1) + std::string(":") + Data;
     int sendOk = sendto(sock, Packet.c_str(), int(Packet.size()), 0, (sockaddr*)ToServer, sizeof(*ToServer));
@@ -51,10 +91,15 @@ void UDPSend(std::string Data) {
 
 void SendLarge(std::string Data) {
     if (Data.length() > 400) {
-        auto res = Comp(std::span<char>(Data.data(), Data.size()));
-        Data = "ABG:" + std::string(res.data(), res.size());
+        try {
+            auto res = Comp(std::span<const char>(Data.data(), Data.size()));
+            Data = "ABG:" + std::string(res.data(), res.size());
+        } catch (const std::exception& e) {
+            error(std::string("SendLarge compression failed: ") + e.what());
+            return;
+        }
     }
-    TCPSend(Data, TCPSock);
+    TCPSend(Data, TCPSock.load());
 }
 
 void UDPParser(std::string_view Packet) {
@@ -64,7 +109,7 @@ void UDPParser(std::string_view Packet) {
             auto res = DeComp(std::span<const char>(substr.data(), substr.size()));
             std::string DeCompPacket = std::string(res.data(), res.size());
             ServerParser(DeCompPacket);
-        } catch (const std::runtime_error& err) {
+        } catch (const std::runtime_error&) {
             error("Error in decompression of UDP, ignoring");
         }
     } else {
@@ -81,12 +126,12 @@ void UDPRcv() {
     ZeroMemory(&FromServer, clientLength);
     static thread_local std::array<char, 10240> Ret {};
     SOCKET sock = static_cast<SOCKET>(UDPSock.load());
-    if (sock == static_cast<SOCKET>(-1)) {
-        debug("UDPSock == -1");
+    if (sock == INVALID_SOCKET) {
+        debug("UDPSock == INVALID_SOCKET");
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return;
     }
-    int32_t Rcv = recvfrom(sock, Ret.data(), Ret.size() - 1, 0, (sockaddr*)&FromServer, &clientLength);
+    int32_t Rcv = recvfrom(sock, Ret.data(), int(Ret.size()) - 1, 0, (sockaddr*)&FromServer, &clientLength);
     if (Rcv <= 0)
         return;
     Ret[Rcv] = 0;
@@ -96,7 +141,7 @@ void UDPRcv() {
 void UDPClientMain(const std::string& IP, int Port) {
 #ifdef _WIN32
     WSADATA data;
-    if (WSAStartup(514, &data)) {
+    if (WSAStartup(MAKEWORD(2, 2), &data)) {
         error("Can't start Winsock!");
         return;
     }
@@ -116,7 +161,7 @@ void UDPClientMain(const std::string& IP, int Port) {
         delete ToServer;
         ToServer = new sockaddr_in {};
         ToServer->sin_family = AF_INET;
-        ToServer->sin_port = htons(Port);
+        ToServer->sin_port = htons(static_cast<uint16_t>(Port));
         if (inet_pton(AF_INET, resolvedIp.c_str(), &ToServer->sin_addr) != 1) {
             const std::string msg = "Некорректный IPv4-адрес сервера: " + resolvedIp;
             error("UDPClientMain: invalid IPv4 address '" + resolvedIp + "'");
@@ -126,35 +171,44 @@ void UDPClientMain(const std::string& IP, int Port) {
             WSACleanup();
             return;
         }
-        UDPSock.store(static_cast<uint64_t>(socket(AF_INET, SOCK_DGRAM, 0)));
+        SOCKET newSock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (newSock == INVALID_SOCKET) {
+            error("UDPClientMain: socket() failed with error: " + std::to_string(WSAGetLastError()));
+            delete ToServer;
+            ToServer = nullptr;
+            WSACleanup();
+            return;
+        }
+        UDPSock.store(static_cast<uint64_t>(newSock));
     }
-    std::future<void> magicSend;
 
-    if (!magic.empty()) {
-        magicSend = std::async(std::launch::async, ([](){
-            for (int i = 0; i < 10; i++) {
-                UDPSend(magic);
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
-        }));
+    gUdpLoopActive.store(true);
+    if (!GetMagic().empty()) {
+        TriggerMagicSend();
     }
+
     GameSend("P" + std::to_string(ClientID.load()));
-    TCPSend("H", TCPSock);
+    TCPSend("H", TCPSock.load());
     UDPSend("p");
     debug("Starting UDP receive loop");
-    while (!Terminate) {
+    while (!Terminate.load()) {
         UDPRcv();
     }
     debug("UDP receive loop done");
 
-    if (magicSend.valid()) {
-        magicSend.get();
+    gUdpLoopActive.store(false);
+    {
+        std::lock_guard lock(gMagicThreadMutex);
+        if (gMagicThread.joinable()) {
+            gMagicThread.join();
+        }
     }
+    gMagicSending.store(false);
 
     {
         std::scoped_lock lock(UDPSendMutex);
-        SOCKET sock = static_cast<SOCKET>(UDPSock.exchange(static_cast<uint64_t>(-1)));
-        if (sock != static_cast<SOCKET>(-1)) {
+        SOCKET sock = static_cast<SOCKET>(UDPSock.exchange(static_cast<uint64_t>(INVALID_SOCKET)));
+        if (sock != INVALID_SOCKET) {
             KillSocket(sock);
         }
         delete ToServer;

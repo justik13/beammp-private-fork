@@ -11,6 +11,9 @@
 
 // Translate windows sockets stuff to linux sockets
 #define SOCKET uint64_t
+#ifndef INVALID_SOCKET
+#define INVALID_SOCKET (static_cast<SOCKET>(-1))
+#endif
 #define SOCKADDR sockaddr
 #define SOCKADDR_IN sockaddr_in
 #define WSAGetLastError() errno

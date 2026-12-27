@@ -7,8 +7,10 @@
 
 #pragma once
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct Bookmark {
@@ -20,42 +22,53 @@ struct Bookmark {
 #ifdef __linux__
 #include "linuxfixes.h"
 #include <bits/types/siginfo_t.h>
-#include <cstdint>
 #include <sys/ucontext.h>
 #include <arpa/inet.h>
 #endif
 
 void NetReset();
 extern bool Dev;
-extern int ping;
+extern std::atomic<int> ping;
 
 [[noreturn]] void CoreNetwork();
 extern std::atomic<int> ClientID;
 extern int LastPort;
-extern bool ModLoaded;
-extern bool Terminate;
+extern std::atomic<bool> ModLoaded;
+extern std::atomic<bool> Terminate;
 extern std::atomic<uint64_t> UDPSock;
-extern uint64_t TCPSock;
-extern std::filesystem::path CachingDirectory;
+extern std::atomic<uint64_t> TCPSock;
 extern bool deleteDuplicateMods;
-extern bool TCPTerminate;
+extern std::atomic<bool> TCPTerminate;
+extern std::atomic<bool> GConnected;
+extern std::atomic<bool> CServer;
+extern std::atomic<signed char> confirmed;
 extern std::string LastIP;
-extern std::string MStatus;
-void SetUlStatus(const std::string& val);
+std::string GetMStatus();
+void SetMStatus(const std::string& val);
 std::string GetUlStatus();
+void SetUlStatus(const std::string& val);
+std::string GetUsername();
+void SetUsername(const std::string& val);
+std::string GetConfiguredNickname();
+void SetConfiguredNickname(const std::string& val);
+std::string GetServerPassword();
+void SetServerPassword(const std::string& val);
+std::filesystem::path GetCachingDirectory();
+void SetCachingDirectory(const std::filesystem::path& val);
+std::string GetUpdateRepo();
+bool GetAutoUpdate();
+void SetAutoUpdate(bool val);
+std::string GetMagic();
+void SetMagic(const std::string& val);
+void TriggerMagicSend();
 void OnGameProcessExited();
 extern std::string PublicKey;
 extern std::string PrivateKey;
-extern std::string ConfiguredNickname;
-extern std::string ServerPassword;
-extern std::string UpdateRepo;
-extern bool AutoUpdate;
 extern std::vector<Bookmark> Bookmarks;
 extern std::string LastConnectIP;
 extern int LastConnectPort;
 extern std::atomic<bool> GameRunning;
 extern std::atomic<bool> CoreGameConnected;
-extern std::string magic;
 bool ConfigSave();
 void RequestAutoJoin(const std::string& ip, int port, const std::string& password);
 void CancelAutoJoin();

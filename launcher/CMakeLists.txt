@@ -12,17 +12,14 @@ set(CMAKE_CXX_STANDARD 20)
 
 set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -DDEBUG")
 
-add_compile_definitions(CPPHTTPLIB_OPENSSL_SUPPORT)
-
 file(GLOB source_files "src/*.cpp" "src/*/*.cpp" "src/*/*.hpp" "include/*.h"  "include/*/*.h" "include/*/*/*.h" "include/*.hpp"  "include/*/*.hpp" "include/*/*/*.hpp")
-find_package(httplib CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(CURL REQUIRED)
 
-set(LAUNCHER_RELEASE_TAG "v1.0.3" CACHE STRING "Embedded launcher release tag")
+set(LAUNCHER_RELEASE_TAG "v1.1.0" CACHE STRING "Embedded launcher release tag")
 string(REGEX REPLACE "^\"|\"$" "" LAUNCHER_RELEASE_TAG "${LAUNCHER_RELEASE_TAG}")
 if (LAUNCHER_RELEASE_TAG STREQUAL "")
-    set(LAUNCHER_RELEASE_TAG "v1.0.3")
+    set(LAUNCHER_RELEASE_TAG "v1.1.0")
 endif()
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseTag.h.in"
@@ -40,7 +37,7 @@ if (WIN32)
     target_compile_options(${PROJECT_NAME} PRIVATE /utf-8)
     target_link_options(${PROJECT_NAME} PRIVATE "/SUBSYSTEM:WINDOWS" "/ENTRY:mainCRTStartup")
     target_link_libraries(${PROJECT_NAME} PRIVATE
-            ZLIB::ZLIB OpenSSL::SSL OpenSSL::Crypto ws2_32 httplib::httplib nlohmann_json::nlohmann_json CURL::libcurl
+            ZLIB::ZLIB OpenSSL::SSL OpenSSL::Crypto ws2_32 nlohmann_json::nlohmann_json CURL::libcurl
             imgui::imgui d3d11 dxgi dwmapi ole32 shell32)
 elseif (UNIX)
     find_package(ZLIB REQUIRED)

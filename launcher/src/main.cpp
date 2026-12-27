@@ -14,8 +14,13 @@
 #include <curl/curl.h>
 #include <cstdio>
 #include <iostream>
+#include <string>
 #include <thread>
+#include <vector>
 #include "Options.h"
+#if defined(_WIN32)
+#include <shellapi.h>
+#endif
 
 Options options;
 
@@ -27,19 +32,40 @@ Options options;
 }
 
 int main(int argc, const char** argv) try {
+    std::vector<std::string> utf8Args;
+    std::vector<const char*> utf8Argv;
+    int effArgc = argc;
+    const char** effArgv = argv;
+
 #if defined(_WIN32)
-    GetEP(Utils::ToWString(std::string(argv[0])).c_str());
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv != nullptr && wargc > 0) {
+        utf8Args.reserve(static_cast<size_t>(wargc));
+        utf8Argv.reserve(static_cast<size_t>(wargc) + 1);
+        for (int i = 0; i < wargc; ++i) {
+            utf8Args.push_back(Utils::FromWString(wargv[i] ? std::wstring(wargv[i]) : std::wstring()));
+        }
+        LocalFree(wargv);
+        for (const auto& s : utf8Args) {
+            utf8Argv.push_back(s.c_str());
+        }
+        utf8Argv.push_back(nullptr);
+        effArgc = wargc;
+        effArgv = utf8Argv.data();
+    }
+    GetEP(Utils::ToWString(std::string(effArgv[0])).c_str());
     SetCurrentDirectoryW(GetBP().c_str());
 #elif defined(__linux__)
     system("clear");
-    GetEP(Utils::ToWString(std::string(argv[0])).c_str());
+    GetEP(Utils::ToWString(std::string(effArgv[0])).c_str());
 #endif
 
     curl_global_init(CURL_GLOBAL_ALL);
 
     InitLog();
     ConfigInit();
-    InitOptions(argc, argv, options);
+    InitOptions(effArgc, effArgv, options);
 
 #if defined(_WIN32)
     if (options.show_console) {

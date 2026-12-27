@@ -30,7 +30,12 @@ static bool HasConsole() {
 
 std::string getDate() {
     time_t tt = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    tm local_tm = *localtime(&tt);
+    tm local_tm {};
+#if defined(_WIN32)
+    localtime_s(&local_tm, &tt);
+#else
+    localtime_r(&tt, &local_tm);
+#endif
     std::stringstream date;
     int S = local_tm.tm_sec;
     int M = local_tm.tm_min;
@@ -62,21 +67,13 @@ void InitLog() {
 }
 void addToLog(const std::string& Line) {
     std::lock_guard lock(gLogMutex);
-    std::ofstream LFS;
-    LFS.open(GetEP() + beammp_wide("Launcher.log"), std::ios_base::app);
+    std::ofstream LFS(GetEP() + beammp_wide("Launcher.log"), std::ios_base::app | std::ios_base::binary);
     if (LFS.is_open()) {
-        LFS << Line.c_str();
-        LFS.close();
+        LFS.write(Line.data(), static_cast<std::streamsize>(Line.size()));
     }
 }
 void addToLog(const std::wstring& Line) {
-    std::lock_guard lock(gLogMutex);
-    std::wofstream LFS;
-    LFS.open(GetEP() + beammp_wide("Launcher.log"), std::ios_base::app);
-    if (LFS.is_open()) {
-        LFS << Line.c_str();
-        LFS.close();
-    }
+    addToLog(Utils::FromWString(Line));
 }
 void info(const std::string& toPrint) {
     std::string Print = getDate() + "[INFO] " + toPrint + "\n";

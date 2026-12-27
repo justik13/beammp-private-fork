@@ -4,6 +4,7 @@
  SPDX-License-Identifier: AGPL-3.0-or-later
 */
 
+#include <array>
 #include <cstring>
 #include "Utils.h"
 #if defined(_WIN32)
@@ -25,6 +26,7 @@
 #include <atomic>
 #include <filesystem>
 #include <thread>
+#include <vector>
 
 #include <fstream>
 
@@ -48,7 +50,7 @@ std::filesystem::path GetGamePath() {
     if (const auto startupIniPath = std::filesystem::path(GetGameDir()) / "startup.ini"; exists(startupIniPath)) {
 
         if (std::ifstream startupIni(startupIniPath); startupIni.is_open()) {
-            std::string contents((std::istreambuf_iterator(startupIni)), std::istreambuf_iterator<char>());
+            std::string contents((std::istreambuf_iterator<char>(startupIni)), std::istreambuf_iterator<char>());
             startupIni.close();
 
             auto ini = Utils::ParseINI(contents);
@@ -58,10 +60,14 @@ std::filesystem::path GetGamePath() {
                 debug("Successfully parsed startup.ini");
 
             std::wstring userPath;
-            if (ini.contains("filesystem") && std::get<std::map<std::string, std::string>>(ini["filesystem"]).contains("UserPath"))
-                userPath = Utils::ToWString(std::get<std::map<std::string, std::string>>(ini["filesystem"])["UserPath"]);
+            if (ini.contains("filesystem") && std::holds_alternative<std::map<std::string, std::string>>(ini["filesystem"])) {
+                auto& fsMap = std::get<std::map<std::string, std::string>>(ini["filesystem"]);
+                if (fsMap.contains("UserPath")) {
+                    userPath = Utils::ToWString(fsMap["UserPath"]);
+                }
+            }
 
-            if (userPath = Utils::ExpandEnvVars(userPath); std::filesystem::exists(userPath)) {
+            if (userPath = Utils::ExpandEnvVars(userPath); !userPath.empty() && std::filesystem::exists(userPath)) {
                 Path = userPath;
                 debug(L"Using custom user folder path from startup.ini: " + Path.wstring());
             } else
@@ -69,18 +75,18 @@ std::filesystem::path GetGamePath() {
         }
 
         if (Path.empty()) {
-            wchar_t* appDataPath = new wchar_t[MAX_PATH];
-            HRESULT result = SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, appDataPath);
+            std::array<wchar_t, MAX_PATH> appDataPath {};
+            HRESULT result = SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, appDataPath.data());
 
             if (!SUCCEEDED(result)) {
                 fatal("Cannot get Local Appdata directory");
             }
 
-            auto BeamNGAppdataPath = std::filesystem::path(appDataPath) / "BeamNG";
+            auto BeamNGAppdataPath = std::filesystem::path(appDataPath.data()) / "BeamNG";
 
             if (const auto beamngIniPath = BeamNGAppdataPath / "BeamNG.Drive.ini"; exists(beamngIniPath)) {
                 if (std::ifstream beamngIni(beamngIniPath); beamngIni.is_open()) {
-                    std::string contents((std::istreambuf_iterator(beamngIni)), std::istreambuf_iterator<char>());
+                    std::string contents((std::istreambuf_iterator<char>(beamngIni)), std::istreambuf_iterator<char>());
                     beamngIni.close();
 
                     auto ini = Utils::ParseINI(contents);
@@ -91,13 +97,18 @@ std::filesystem::path GetGamePath() {
 
                     std::wstring userPath;
 
-                    if (ini.contains("userFolder")) {
+                    if (ini.contains("userFolder") && std::holds_alternative<std::string>(ini["userFolder"])) {
                         userPath = Utils::ToWString(std::get<std::string>(ini["userFolder"]));
-                        userPath.erase(0, userPath.find_first_not_of(L" \t"));
-
+                        size_t first = userPath.find_first_not_of(L" \t");
+                        if (first == std::wstring::npos) {
+                            userPath.clear();
+                        } else {
+                            userPath.erase(0, first);
+                        }
                     }
 
-                    if (userPath = std::filesystem::path(Utils::ExpandEnvVars(userPath)); std::filesystem::exists(userPath)) {
+                    if (userPath = std::filesystem::path(Utils::ExpandEnvVars(userPath)).wstring();
+                        !userPath.empty() && std::filesystem::exists(userPath)) {
                         Path = userPath;
                         debug(L"Using custom user folder path from BeamNG.Drive.ini: " + Path.wstring());
                     } else
@@ -108,14 +119,10 @@ std::filesystem::path GetGamePath() {
             if (Path.empty()) {
                 Path = BeamNGAppdataPath / "BeamNG.drive";
             }
-
-            delete[] appDataPath;
         }
     }
 
-    std::string Ver = CheckVer(GetGameDir());
-    Ver = Ver.substr(0, Ver.find('.', Ver.find('.') + 1));
-    Path /= Utils::ToWString("current");
+    Path /= L"current";
     return Path;
 }
 #elif defined(__linux__)
@@ -135,13 +142,12 @@ std::filesystem::path GetGamePath() {
     if (Path.empty()) {
         // Right now only steam is supported
         struct passwd* pw = getpwuid(getuid());
-        std::string homeDir = pw->pw_dir;
-
-        Path = homeDir + "/.local/share/BeamNG/BeamNG.drive/";
+        if (pw != nullptr && pw->pw_dir != nullptr) {
+            std::string homeDir = pw->pw_dir;
+            Path = homeDir + "/.local/share/BeamNG/BeamNG.drive/";
+        }
     }
 
-    std::string Ver = CheckVer(GetGameDir());
-    Ver = Ver.substr(0, Ver.find('.', Ver.find('.') + 1));
     Path /= "current/";
     return Path;
 }
@@ -149,49 +155,49 @@ std::filesystem::path GetGamePath() {
 
 #if defined(_WIN32)
 void StartGame(std::wstring Dir) {
-    BOOL bSuccess = FALSE;
-    PROCESS_INFORMATION pi;
-    STARTUPINFOW si = { 0 };
+    PROCESS_INFORMATION pi {};
+    STARTUPINFOW si {};
     si.cb = sizeof(si);
-    std::wstring BaseDir = Dir; //+"\\Bin64";
-    // Dir += R"(\Bin64\BeamNG.drive.x64.exe)";
-    Dir += L"\\BeamNG.drive.exe";
-    std::wstring gameArgs = L"";
+    std::wstring BaseDir = Dir;
+    std::wstring exePath = Dir + L"\\BeamNG.drive.exe";
+    std::wstring cmdLine = Utils::QuoteWinArg(exePath);
 
     for (int i = 0; i < options.game_arguments_length; i++) {
-        gameArgs += L" ";
-        gameArgs += Utils::ToWString(options.game_arguments[i]);
+        if (options.game_arguments[i] == nullptr) {
+            continue;
+        }
+        cmdLine += L" ";
+        cmdLine += Utils::QuoteWinArg(Utils::ToWString(options.game_arguments[i]));
     }
 
-    std::wstring cmdLine = L"\"" + Dir + L"\"" + gameArgs;
     debug(L"BeamNG command line: " + cmdLine);
 
-    bSuccess = CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr, BaseDir.c_str(), &si, &pi);
+    BOOL bSuccess = CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr, BaseDir.c_str(), &si, &pi);
     if (bSuccess) {
         info("Game Launched!");
         GamePID = pi.dwProcessId;
-        GameRunning = true;
+        GameRunning.store(true);
         SetUiStatus("Запущено меню BeamNG.drive...");
         WaitForSingleObject(pi.hProcess, INFINITE);
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
-        GameRunning = false;
+        GameRunning.store(false);
         GamePID = 0;
         OnGameProcessExited();
         info("Game Closed!");
     } else {
-        GameRunning = false;
-        std::string err = "";
+        GameRunning.store(false);
+        std::string err;
 
         DWORD dw = GetLastError();
-        char* lpErrorMsgBuffer = nullptr;
+        wchar_t* lpErrorMsgBuffer = nullptr;
 
-        if (FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, dw,
-                MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), reinterpret_cast<LPSTR>(&lpErrorMsgBuffer), 0, nullptr)
-            == 0) {
+        if (FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, dw,
+                MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), reinterpret_cast<LPWSTR>(&lpErrorMsgBuffer), 0, nullptr)
+            == 0 || lpErrorMsgBuffer == nullptr) {
             err = "Unknown error code: " + std::to_string(dw);
         } else {
-            err = "Error " + std::to_string(dw) + ": " + std::string(lpErrorMsgBuffer);
+            err = "Error " + std::to_string(dw) + ": " + Utils::FromWString(lpErrorMsgBuffer);
             LocalFree(lpErrorMsgBuffer);
         }
 
@@ -212,28 +218,34 @@ void StartGame(std::string Dir) {
     pid_t pid;
 
     posix_spawn_file_actions_t file_actions;
-    auto status = posix_spawn_file_actions_init(&file_actions);
-    // disable stdout
-    if (status != 0) {
-        error(std::string("posix_spawn_file_actions_init failed: ") + std::strerror(errno));
-    }
-    status = posix_spawn_file_actions_addclose(&file_actions, STDOUT_FILENO);
-    if (status != 0) {
-        error(std::string("posix_spawn_file_actions_addclose for STDOUT failed: ") + std::strerror(errno));
-    }
-    status = posix_spawn_file_actions_addclose(&file_actions, STDERR_FILENO);
-    if (status != 0) {
-        error(std::string("posix_spawn_file_actions_addclose for STDERR failed: ") + std::strerror(errno));
+    auto initStatus = posix_spawn_file_actions_init(&file_actions);
+    if (initStatus != 0) {
+        error(std::string("posix_spawn_file_actions_init failed: ") + std::strerror(initStatus));
+    } else {
+        auto status = posix_spawn_file_actions_addclose(&file_actions, STDOUT_FILENO);
+        if (status != 0) {
+            error(std::string("posix_spawn_file_actions_addclose for STDOUT failed: ") + std::strerror(status));
+        }
+        status = posix_spawn_file_actions_addclose(&file_actions, STDERR_FILENO);
+        if (status != 0) {
+            error(std::string("posix_spawn_file_actions_addclose for STDERR failed: ") + std::strerror(status));
+        }
     }
 
     // launch the game
-    int result = posix_spawn(&pid, filename.c_str(), &file_actions, NULL, const_cast<char**>(argv.data()), environ);
+    int result = posix_spawn(&pid, filename.c_str(), initStatus == 0 ? &file_actions : nullptr, NULL, const_cast<char**>(argv.data()), environ);
+    if (initStatus == 0) {
+        posix_spawn_file_actions_destroy(&file_actions);
+    }
 
     if (result != 0) {
+        GameRunning.store(false);
         error("Failed to Launch the game! launcher closing soon");
         return;
     } else {
+        int status = 0;
         waitpid(pid, &status, 0);
+        GameRunning.store(false);
         error("Game Closed! launcher closing soon");
     }
 
@@ -243,7 +255,7 @@ void StartGame(std::string Dir) {
 #endif
 
 void InitGame(const beammp_fs_string& Dir) {
-    if (!options.no_launch && !GameRunning.load()) {
+    if (!options.no_launch && !GameRunning.exchange(true)) {
         std::thread Game(StartGame, Dir);
         Game.detach();
     }

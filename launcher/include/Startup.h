@@ -30,6 +30,7 @@ struct UpdateSnapshot {
 void InitLauncher();
 UpdateSnapshot GetUpdateSnapshot();
 void StartPrivateUpdateDownload();
+void WaitForUpdateSwapBeforeExit();
 beammp_fs_string GetEP(const beammp_fs_char* P = nullptr);
 std::filesystem::path GetBP(const beammp_fs_char* P = nullptr);
 std::filesystem::path GetGamePath();

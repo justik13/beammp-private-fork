@@ -52,26 +52,27 @@ void InitOptions(int argc, const char *argv[], Options &options) {
                 continue;
             }
 
-            int port = options.port;
+            int port = static_cast<int>(options.port);
+            bool parsedOk = false;
 
             try {
                 port = std::stoi(argv[i + 1]);
+                parsedOk = true;
             } catch (std::exception& e) {
                 error("Invalid port specified: " + std::string(argv[i + 1]) + " " + std::string(e.what()));
             }
 
-            if (port <= 0) {
+            if (!parsedOk || port <= 0 || port > 65535) {
                 std::string error_message =
-                    "Port invalid, must be a non-zero positive "
-                    "integer, resorting to default (";
-                error_message += options.port;
+                    "Port invalid, must be between 1 and 65535, resorting to default (";
+                error_message += std::to_string(options.port);
                 error_message += ")";
                 error(error_message);
-                i++;
+                i += 2;
                 continue;
             }
 
-            options.port = port;
+            options.port = static_cast<unsigned int>(port);
             i++;
         } else if (argument == "-v" || argument == "--verbose") {
             options.verbose = true;
@@ -91,6 +92,8 @@ void InitOptions(int argc, const char *argv[], Options &options) {
         } else if (argument == "--user-path") {
             if (i + 1 >= argc) {
                 error("You must specify a path after the `--user-path` argument");
+                i++;
+                continue;
             }
             options.user_path = argv[i + 1];
             i++;
