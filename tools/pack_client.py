@@ -7,9 +7,11 @@ import sys
 import zipfile
 
 EXCLUDE_DIRS = {".git", ".github", "__pycache__"}
-EXCLUDE_FILES = {".gitignore", ".gitattributes", ".DS_Store", "Thumbs.db", "desktop.ini"}
+EXCLUDE_DIRS_LOWER = {d.lower() for d in EXCLUDE_DIRS}
+EXCLUDE_FILES = {".gitignore", ".gitattributes", ".ds_store", "thumbs.db", "desktop.ini"}
+EXCLUDE_SUFFIXES_LOWER = (".pyc", ".tmp", ".bak")
 INCLUDE_ROOT_FILES = {"CODE_OF_CONDUCT.md", "CONTRIBUTING.md", "NOTICES.md", "README.md", "LICENSE"}
-INCLUDE_ROOT_DIRS = {"icons", "locales", "lua", "scripts", "settings", "ui", "vehicles"}
+INCLUDE_ROOT_DIRS = {"3rd_party_licenses", "icons", "locales", "lua", "scripts", "settings", "ui", "vehicles"}
 
 
 def main() -> int:
@@ -40,9 +42,10 @@ def main() -> int:
                         count += 1
                 elif os.path.isdir(full) and item in INCLUDE_ROOT_DIRS:
                     for root, dirs, files in os.walk(full):
-                        dirs[:] = sorted(d for d in dirs if d not in EXCLUDE_DIRS)
+                        dirs[:] = sorted(d for d in dirs if d.lower() not in EXCLUDE_DIRS_LOWER)
                         for fn in sorted(files):
-                            if fn in EXCLUDE_FILES or fn.endswith((".pyc", ".tmp", ".bak")):
+                            fn_lower = fn.lower()
+                            if fn_lower in EXCLUDE_FILES or fn_lower.endswith(EXCLUDE_SUFFIXES_LOWER):
                                 continue
                             fp = os.path.join(root, fn)
                             arc = os.path.relpath(fp, args.src).replace("\\", "/")

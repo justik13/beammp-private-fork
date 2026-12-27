@@ -23,7 +23,17 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
 def main() -> int:
+    configure_stdio()
     parser = argparse.ArgumentParser(description="Generate mods.json manifest for BeamMP private fork")
     parser.add_argument("mods_dir", help="Folder containing client .zip mods")
     parser.add_argument("--out", default="mods.json", help="Output mods.json path (default: mods.json)")
@@ -74,9 +84,16 @@ def main() -> int:
 
     out_dir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(out_dir, exist_ok=True)
-    with open(args.out, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(manifest, f, indent=4, ensure_ascii=False)
-        f.write("\n")
+    tmp_out = args.out + ".tmp"
+    try:
+        with open(tmp_out, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(manifest, f, indent=4, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp_out, args.out)
+    except Exception:
+        if os.path.exists(tmp_out):
+            os.remove(tmp_out)
+        raise
 
     print(
         f"\nWrote {args.out}: {len(manifest)} external mod(s), "
