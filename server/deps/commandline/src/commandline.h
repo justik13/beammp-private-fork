@@ -25,6 +25,8 @@ public:
     void enable_key_debug() { m_backend->enable_key_debug(); }
     void disable_key_debug() { m_backend->disable_key_debug(); }
 
+    void request_stop() { m_backend->request_stop(); }
+
     // gets called when a command is ready
     std::function<void(Commandline&)> on_command { nullptr };
 

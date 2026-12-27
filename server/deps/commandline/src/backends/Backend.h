@@ -30,6 +30,9 @@ public:
     virtual void enable_key_debug() = 0;
     virtual void disable_key_debug() = 0;
 
+    // Signals backend input loop to stop reading promptly (lock-free / callback-safe).
+    virtual void request_stop() { }
+
     // gets called when a command is ready
     std::function<void(Backend&)> on_command { nullptr };
 

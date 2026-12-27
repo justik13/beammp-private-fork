@@ -2,7 +2,10 @@
 
 #include "Backend.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -28,16 +31,24 @@ public:
     std::string prompt() const override;
     void enable_key_debug() override;
     void disable_key_debug() override;
+    void request_stop() override;
 
 private:
-    void thread_main();
+    struct SharedState {
+        std::atomic<bool> shutdown { false };
+        mutable std::mutex cmd_mtx {};
+        std::deque<std::string> input_queue {};
+        std::mutex cb_mtx {};
+        std::mutex done_mtx {};
+        std::condition_variable done_cv {};
+        bool done { false };
+    };
 
-    mutable std::mutex m_cmd_mtx {};
+    static void thread_main(std::shared_ptr<SharedState> state, BufferedBackend* self);
+
     mutable std::mutex m_out_mtx {};
     mutable std::mutex m_prompt_mtx {};
-    mutable std::mutex m_shutdown_mtx {};
-    bool m_shutdown = false;
-    std::deque<std::string> m_input_queue {};
+    std::shared_ptr<SharedState> m_state;
     std::string m_prompt;
     std::thread m_thread;
 };

@@ -809,7 +809,8 @@ void TConsole::InitializeCommandline() {
                 if (!mLuaEngine) {
                     beammp_error("Attempted to run a command before Lua engine started. Please wait and try again.");
                 } else if (cmd == "exit") {
-                    beammp_info("gracefully shutting down");
+                    beammp_info("gracefully shutting down via console");
+                    mCommandline->request_stop();
                     RequestGracefulShutdown();
                 } else if (cmd == "say") {
                     RunAsCommand(TrimmedCmd, true);
