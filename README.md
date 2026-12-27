@@ -26,14 +26,21 @@
 - **Этап 3 — задел под трафик и автообновление:**
   - **Unreliable UDP-события для Lua-плагинов:** `TriggerServerEventUnreliable(name, data)` (клиент) и `MP.TriggerClientEventUnreliable(playerId, name, data)` (сервер) — до `1200` байт летят по UDP (буфер приёма на сервере расширен до `2048` байт), крупнее автоматически падают на TCP.
   - **Метаданные сущности:** `MP.SetVehicleMeta(pid, vid, "player"|"traffic"|"prop", ownerId, generation)` и `MP.GetVehicleMeta(pid, vid)`.
-  - **Автообновление с GitHub Releases (`v0.3.0`):** опциональные поля `"AutoUpdate"` (`false` по умолчанию в коде, `true` в шаблоне `templates/Launcher.example.cfg`) и `"UpdateRepo"` (`"justik13/beammp-private-fork"`) в `Launcher.cfg` + job `release` в CI по тегам `v*`. CI вшивает `LAUNCHER_RELEASE_TAG` прямо в `BeamMP-Launcher.exe`, поэтому лаунчер не перекачивает сам себя после обновления и откладывает замену файлов, пока игра запущена или идёт подключение. Проверяет HTTP `2xx`, сигнатуры `PK`/`MZ`, делает откат при ошибке переименования и пишет `version.txt` только при полном успехе.
+  - **Автообновление с GitHub Releases:** опциональные поля `"AutoUpdate"` (`false` по умолчанию в коде, `true` в шаблоне `templates/Launcher.example.cfg`) и `"UpdateRepo"` (`"justik13/beammp-private-fork"`) в `Launcher.cfg` + job `release` в CI по тегам `v*`. CI вшивает `LAUNCHER_RELEASE_TAG` прямо в `BeamMP-Launcher.exe`, поэтому лаунчер не перекачивает сам себя после обновления и откладывает замену файлов, пока игра запущена или идёт подключение. Проверяет HTTP `2xx`, сигнатуры `PK`/`MZ`, делает откат при ошибке переименования и пишет `version.txt` только при полном успехе.
   - Локальный HTTP-прокси в `launcher/src/Network/Http.cpp` полностью отвязан от `backend.beammp.com` / `forum.beammp.com`; удалены неиспользуемые `CheckName`, `CheckThumbprint`, `VerifySignature`, старый `CheckForUpdates`.
+- **`v1.0.0` — безопасность, протокол `fork-1` и стабильность:**
+  - **Рукопожатие `fork-1` и защита пароля:** обязательная проверка версии протокола (`fork-1`), `SHA-256` challenge-response аутентификация по одноразовому `nonce` (пароль больше никогда не передаётся по TCP открытым текстом) и per-IP rate-limit (`5` ошибок за `60 с` → блокировка на `60 с`). В `BeamMP-Server --version` теперь выводится тег релиза и версия протокола (`BeamMP-Server v3.9.4 (<tag>, proto fork-1)`).
+  - **Сервер (`server/`):** исправлен лимит TCP-заголовка до аутентификации (`4096` B через явный `IsAuthenticated()`), потокобезопасная отправка `UDPSend` с игнорированием транзиентных ошибок, `O(1)` поиск UDP-клиентов по `unordered_map`, `condition_variable` в `Looper`, ограничение `MissedPacketQueue`, пропущены лишние аллокации на горячем пути `'Zb'` и добавлены юнит-тесты (SHA-256 challenge-response, rate-limiter, `IsAuthenticated`).
+  - **Лаунчер (`launcher/`):** проверка границ TCP-заголовка в `TCPRcv` (`<= 100 MiB`) и 64-битный `SOCKET`, защита `SetupListener()` / `AutoPing` / `ToServer` при переподключениях, удалён устаревший `SyncResources`, добавлена кнопка **«Копировать»** в блоке ошибок GUI (UTF-8 → UTF-16).
+  - **Клиент (`client/`):** исправлен потенциальный бесконечный цикл ретраев в `MPGameNetwork.lua` / `MPCoreNetwork.lua`, добавлена защита `HandleNetwork[code]`, переиспользуются `ffi.new`-буферы для заголовков и `'t'`-пакетов, удалён мёртвый код.
+  - **Спецификация протокола:** полная документация сетевых форматов (`fork-1`, `'Zb'`, `'t'`, `'u'`, `'J'`, `mods.json`) — см. [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Структура репозитория
 
 - `server/` — форк `BeamMP-Server` (C++20 + Lua 5.3.5) с подмодулями `deps/commandline`, `deps/toml11`
 - `launcher/` — форк `BeamMP-Launcher` (C++20, Windows)
 - `client/` — форк клиентского Lua-мода `BeamMP`
+- `docs/` — [PROTOCOL.md](docs/PROTOCOL.md) (спецификация протокола `fork-1`)
 - `templates/` — готовые шаблоны `ServerConfig.example.toml`, `Launcher.example.cfg`, `beammp.service` (systemd) и `README-FRIENDS.txt` (памятка для друзей)
 - `tools/gen_manifest.py` — генератор `mods.json` с SHA-256 для VPS
 - `tools/pack_client.py` — сборщик `dist/BeamMP.zip`
@@ -112,8 +119,8 @@ BeamMP-Private/
 ## Сборка
 
 На этом ПК нет локального C++-тулчейна (`cmake`/MSVC/`vcpkg`), поэтому сборка настроена в GitHub Actions (`.github/workflows/build.yml`) с кэшированием бинарных архивов `vcpkg` через `actions/cache@v4`:
-- `build-server-ubuntu24`: собирает `BeamMP-Server` под Ubuntu 24.04 и прогоняет `BeamMP-Server-tests`
-- `build-server-windows`: собирает статический `BeamMP-Server-win64.exe` и прогоняет `BeamMP-Server-tests.exe`
+- `build-server-ubuntu24`: собирает `BeamMP-Server` под Ubuntu 24.04 со встроенным `SERVER_RELEASE_TAG` и прогоняет `BeamMP-Server-tests`
+- `build-server-windows`: собирает статический `BeamMP-Server-win64.exe` со встроенным `SERVER_RELEASE_TAG` и прогоняет `BeamMP-Server-tests.exe`
 - `build-launcher-windows`: собирает статический `BeamMP-Launcher.exe` со встроенным `LAUNCHER_RELEASE_TAG`
 - `pack-client`: пакует `dist/BeamMP.zip`
 - `release`: по тегам `v*` публикует все 5 файлов в GitHub Releases
