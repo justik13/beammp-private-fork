@@ -189,19 +189,16 @@ void TResourceManager::RefreshFiles() {
 
             const size_t FileSize = std::filesystem::file_size(File);
             size_t Read = 0;
-            std::vector<char> Data;
+            constexpr size_t HASH_READ_CHUNK_SIZE = 1024 * 1024;
+            std::vector<char> Data(std::min<size_t>(FileSize, HASH_READ_CHUNK_SIZE));
             while (Read < FileSize) {
-                Data.resize(size_t(std::min<size_t>(FileSize - Read, 4096)));
-                size_t RealDataSize = Data.size();
-                stream.read(Data.data(), std::streamsize(Data.size()));
-                if (stream.eof() || stream.fail()) {
-                    RealDataSize = size_t(stream.gcount());
-                }
-                Data.resize(RealDataSize);
+                const size_t toRead = std::min<size_t>(FileSize - Read, Data.size());
+                stream.read(Data.data(), static_cast<std::streamsize>(toRead));
+                const size_t RealDataSize = static_cast<size_t>(stream.gcount());
                 if (RealDataSize == 0) {
                     break;
                 }
-                if (RealDataSize > 0 && !EVP_DigestUpdate(mdctx, Data.data(), Data.size())) {
+                if (!EVP_DigestUpdate(mdctx, Data.data(), RealDataSize)) {
                     EVP_MD_CTX_free(mdctx);
                     throw std::runtime_error("EVP_DigestUpdate() failed");
                 }
@@ -270,6 +267,21 @@ void TResourceManager::RefreshFiles() {
             ++it;
         }
     }
+
+    std::sort(mMods.begin(), mMods.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
+        std::string nameA = a["file_name"].get<std::string>();
+        std::string nameB = b["file_name"].get<std::string>();
+        std::transform(nameA.begin(), nameA.end(), nameA.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        std::transform(nameB.begin(), nameB.end(), nameB.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (nameA != nameB) {
+            return nameA < nameB;
+        }
+        return a["file_name"].get<std::string>() < b["file_name"].get<std::string>();
+    });
 
     mModsLoaded = 0;
     mMaxModSize = 0;
