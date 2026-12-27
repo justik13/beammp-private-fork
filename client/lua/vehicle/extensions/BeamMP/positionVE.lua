@@ -8,6 +8,19 @@ local abs = math.abs
 local min = math.min
 local max = math.max
 local sqrt = math.sqrt
+local huge = math.huge
+
+local function isFiniteNumber(x)
+  return type(x) == "number" and x == x and x ~= huge and x ~= -huge
+end
+
+local function isFiniteVec3(x, y, z)
+  return isFiniteNumber(x) and isFiniteNumber(y) and isFiniteNumber(z)
+end
+
+local function isFiniteQuat(x, y, z, w)
+  return isFiniteNumber(x) and isFiniteNumber(y) and isFiniteNumber(z) and isFiniteNumber(w)
+end
 
 local vectorSmoothing = {}
 vectorSmoothing.__index = vectorSmoothing
@@ -187,7 +200,12 @@ end
 
 local function applyRemoteState(tim, ping, px, py, pz, vx, vy, vz, qx, qy, qz, qw, rvx, rvy, rvz, isClockSynced, localServerMs, isTp)
 	local simspeedfraction = 1 / simSpeedReal
-	if not tim then return end
+	if not isFiniteNumber(tim) then return end
+	if not isFiniteVec3(px, py, pz) or not isFiniteVec3(vx, vy, vz) or not isFiniteQuat(qx, qy, qz, qw) or not isFiniteVec3(rvx, rvy, rvz) then
+		log('W', 'applyRemoteState', 'skipped invalid non-finite remote state values')
+		return
+	end
+	if not isFiniteNumber(ping) then ping = 0 end
 	local wantClockSynced = (isClockSynced and localServerMs ~= nil)
 	local syncChanged = (remoteData.timer >= 0) and (remoteData.clockSynced ~= wantClockSynced)
 	if not isTp and not syncChanged and remoteData.timer > tim and (remoteData.timer - tim) < 3 then return end
@@ -462,7 +480,10 @@ local function getVehicleRotation()
 	vel:set(smoothVel)
 	cog:setCross(cog, rvel)
 	vel:setAdd(cog)
-	if vel ~= vel then log('E','getVehicleRotation', 'skipped invalid velocity values') return end
+	if not isFiniteVec3(pos.x, pos.y, pos.z) or not isFiniteVec3(vel.x, vel.y, vel.z) or not isFiniteQuat(rot.x, rot.y, rot.z, rot.w) or not isFiniteVec3(rvel.x, rvel.y, rvel.z) then
+		log('E', 'getVehicleRotation', 'skipped invalid non-finite state values')
+		return
+	end
 
 	vel:setScaled(simSpeedReal)
 	rvel:setScaled(simSpeedReal)

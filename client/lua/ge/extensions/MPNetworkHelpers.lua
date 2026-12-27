@@ -45,9 +45,10 @@ M.receive = function(launcherSocket, recvState)
 		if not fullBody then
 			if recvStatus == 'timeout' then
 				-- combine the previously received partial (if any) with this partial
-				recvState.data = partialBody
+				local partialLen = partialBody and #partialBody or 0
+				recvState.data = partialBody or ""
 				recvState.state = 'partial'
-				recvState.missing = len - #partialBody
+				recvState.missing = len - partialLen
 				log('W', 'receive', 'Partial receive, missing '..tostring(recvState.missing)..' bytes')
 				return recvState
 			end
@@ -70,10 +71,11 @@ M.receive = function(launcherSocket, recvState)
 		if not fullBody then
 			if recvStatus == 'timeout' then
 				-- combine the previously received partial (if any) with this partial
+				local partialLen = partialBody and #partialBody or 0
 				recvState.data = recvState.data..(partialBody or "")
 				recvState.state = 'partial'
 				-- subtract what we've received now
-				recvState.missing = recvState.missing - #partialBody
+				recvState.missing = recvState.missing - partialLen
 				log('W', 'receive', 'Partial receive AGAIN, missing '..tostring(recvState.missing)..' bytes')
 				return recvState
 			end
