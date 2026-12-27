@@ -1,4 +1,4 @@
-# BeamMP Private Fork — Wire Protocol (`fork-1`, v1.0.3)
+# BeamMP Private Fork — Wire Protocol (`fork-1`, v1.1.0)
 
 Concise specification of the custom protocol extensions and wire formats implemented in this repository. All offsets, sizes, and field names match the actual source code.
 
@@ -19,10 +19,10 @@ BeamNG.drive Lua (Windows)
 
 - **Local hops (`4444` / `4445`):** Length-prefixed TCP frames (`[int32_t LE payload_len][payload_bytes]`).
   - `launcherPort` (default `4444`): control channel (auth state, `'J'` auto-join, mod sync trigger, session lifecycle).
-  - `launcherPort + 1` (default `4445`): in-session game proxy (`GlobalHandler.cpp` `SetupListener()`).
+  - `launcherPort + 1` (default `4445`): in-session game proxy (`GlobalHandler.cpp` `SetupListener()`), bound strictly to `127.0.0.1` (not `0.0.0.0`; requires `launcherPort < 65535`).
 - **Remote hop (`30814` TCP + UDP):**
-  - **TCP:** framed `[int32_t LE payload_len][payload_bytes]` (after the initial 1-byte raw `'C'` handshake byte). Unauthenticated clients are capped at `4096` bytes per TCP header (`TNetwork.cpp`, gated by `TClient::IsAuthenticated()`). Authenticated clients allow up to `100 MiB`.
-  - **UDP:** unframed datagrams (server receive buffer `2048` bytes in `TNetwork::UDPRcvFromClient`). Used for `'Zb'` telemetry, `'u'` unreliable events (`<= 1200` B), and ping `'p'`.
+  - **TCP:** framed `[int32_t LE payload_len][payload_bytes]` (after the initial 1-byte raw `'C'` handshake byte). Unauthenticated clients are capped at `4096` bytes per TCP header (`TNetwork.cpp`, gated by `TClient::IsAuthenticated()`), and `ABG:` decompression is rejected before authentication. Authenticated clients allow up to `100 MiB` (likewise in Lua `MPNetworkHelpers.receive`, which also buffers 1–3 byte `partial_header` reads and skips `len == 0` frames). TCP writes per client are serialized under `mTCPSendMutex` and sockets are closed in `~TClient()`; outbound Lua TCP writes queue partial tails in a bounded outbox (`4 MiB`).
+  - **UDP:** unframed datagrams (server receive buffer `2048` bytes in `TNetwork::UDPRcvFromClient`). Used for `'Zb'` telemetry, `'u'` unreliable events (`<= 1200` B), and ping `'p'`. `ABG:` decompression in `GlobalParser` runs only for UDP packets (avoiding double decompression on TCP).
 
 ### Launcher -> Server Routing (`GlobalHandler.cpp`)
 
@@ -32,7 +32,7 @@ BeamNG.drive Lua (Windows)
 
 ## 2. `fork-1` Auth Handshake, Version Check & Rate Limit
 
-Server CMake embeds `SERVER_RELEASE_TAG` (default `"v1.0.3"`) and `FORK_PROTOCOL_VERSION` (`"fork-1"`) via `server/cmake/ReleaseTag.h.in` -> `generated/ReleaseTag.h`. `--version` prints:
+Server CMake embeds `SERVER_RELEASE_TAG` (default `"v1.1.0"`) and `FORK_PROTOCOL_VERSION` (`"fork-1"`) via `server/cmake/ReleaseTag.h.in` -> `generated/ReleaseTag.h`. `--version` prints:
 
 ```text
 BeamMP-Server v3.9.4 (<SERVER_RELEASE_TAG>, proto fork-1)
@@ -42,7 +42,7 @@ TCP framing is unchanged (`[int32_t LE payload_len][payload_bytes]`) after step 
 
 1. **C -> S (raw 1 B):** `'C'` (`0x43`).
 2. **C -> S (framed):** `"VC" + <client_version>`. Server requires length > 3 B, prefix `"VC"`, and version >= `ClientMinimumVersion()` (`2.7.0`). On failure: `"KOutdated version, launcher version >=2.7.0 required to join!"`.
-3. **Per-IP Auth Rate Limit (server):** Normalized IP (IPv4-mapped IPv6 converted to IPv4). Policy: `5` failed attempts within a `60s` window trigger a `60s` cooldown (bounded map of `4096` entries, pruned/evicted). If locked out, server replies `"KToo many failed authentication attempts. Try again in <N>s."` and closes without sending a challenge.
+3. **Per-IP Auth Rate Limit (server):** Normalized IP (IPv4-mapped IPv6 converted to IPv4). Checked **before** reading `"VC"` as well as on password failures. Policy: `5` failed attempts within a `60s` window trigger a `60s` cooldown (bounded map of `4096` entries, pruned/evicted). If locked out, server replies `"KToo many failed authentication attempts. Try again in <N>s."` and closes without sending a challenge.
 4. **S -> C (framed challenge):** `'A'` followed immediately by a JSON object (always sent, even when no password is set):
    ```json
    A{"nonce":"<64 lowercase hex chars>","proto":"fork-1","pw":true}
@@ -75,7 +75,7 @@ TCP framing is unchanged (`[int32_t LE payload_len][payload_bytes]`) after step 
 
 ## 3. `'Zb'` 84-Byte Binary Vehicle Telemetry (UDP)
 
-Defined identically in `server/include/BinaryPosPacket.h` and `client/lua/ge/extensions/positionGE.lua` (`#pragma pack(push, 1)`, little-endian, `sizeof == 84`). Outbound rate is controlled by `positionSyncHz` (default `60` Hz, clamped to `20..100` Hz in `MPUpdatesGE.lua`).
+Defined identically in `server/include/BinaryPosPacket.h` and `client/lua/ge/extensions/positionGE.lua` (`#pragma pack(push, 1)`, little-endian, `sizeof == 84`). `'Zb'` is **unconditional** (the legacy `'Zp'` / `useBinaryPos = false` fallback has been removed). Outbound rate is controlled by `positionSyncHz` (default `60` Hz, clamped to `20..100` Hz in `MPUpdatesGE.lua`). Server rejects non-finite `'Zb'` fields and caps per-client position/sequence tracking maps (existing car or `<= 64` entries), zeroing `kind`/`generation`/`ownerId` when no server meta is set.
 
 | Offset | Size | Type | Field | Notes |
 | --- | --- | --- | --- | --- |
@@ -113,7 +113,7 @@ Defined identically in `server/include/BinaryPosPacket.h` and `client/lua/ge/ext
 | 6 | `0x40` | `highbeam` (`lights_state >= 2`) | Populated on send; headlights stay synced via TCP |
 | 7 | `0x80` | `handbrake` (`parkingbrake > 0.5`) | Applied via `MPInputsVE.applyUdpInputs` (`parkingbrake`) |
 
-When `useBinaryPos = true` (default), `MPInputsVE.lua` omits `steering`/`throttle`/`brake`/`parkingbrake`/`clutch` (`s/t/b/p/c`) from reliable TCP `'Vi'` updates because they ride inline in `'Zb'`.
+Because `'Zb'` is unconditional, `MPInputsVE.lua` always omits `steering`/`throttle`/`brake`/`parkingbrake`/`clutch` (`s/t/b/p/c`) from reliable TCP `'Vi'` updates because they ride inline in `'Zb'`.
 
 ### 4-Slot Adaptive Jitter Buffer (`positionGE.lua`)
 
@@ -121,7 +121,7 @@ When `useBinaryPos = true` (default), `MPInputsVE.lua` omits `steering`/`throttl
 - `targetBufMs = clamp(jitterMs * 1.5, 0, 45)`.
 - If `targetBufMs <= 1.5` ms (or on `teleport` / `generation` change / stream reset), packets deliver immediately to `positionVE.lua`.
 - Otherwise, packets enter a **4-slot ring buffer** (`st.ring`) and drain in `onPreRender` once `(nowMs() - arrMs) >= targetBufMs`. When full (`count >= 4`), the oldest slot is flushed immediately to `positionVE.lua` instead of being dropped.
-- `positionVE.lua` clamps prediction to `[-0.10, 0.18]` s (`maxPredictBack` / `maxPredictAhead`) and damps the quadratic acceleration term by `1 / (1 + |rvel| * 1.5)`.
+- `positionVE.lua` clamps prediction to `[-0.10, 0.18]` s (`maxPredictBack` / `maxPredictAhead`), damps the quadratic acceleration term by `1 / (1 + |rvel| * 1.5)`, uses a `0.35s` `packetTimeout`, and runs a time-based reset settle (`0.12s` forced reset teleport, soft-correction gate `timeSinceReset >= 0.12 and framesSinceReset >= 2`). `MPVehicleGE.lua` throttles server reset events with a `0.05s` window.
 
 ---
 
@@ -182,9 +182,15 @@ Generated by `tools/gen_manifest.py` and placed at `<server>/Resources/Client/mo
 
 Server validation (`IsValidExternalManifestEntry` in `server/src/TResourceManager.cpp`):
 - Entry must be a JSON object with `"external": true` or `"protected": true`.
-- Key must be a plain filename (no directory traversal) ending in `.zip`.
+- Key must be a plain filename (no `/`, `\`, traversal, or control characters `< 0x20`/`0x7F`) ending in `.zip` (case-insensitive `.zip`/`.ZIP`).
 - `"hash"` must be a 64-character hexadecimal SHA-256 string (lowercased on load).
 - `"filesize"` must be a positive unsigned integer (`> 0`).
 - Invalid entries without a backing file on disk are pruned from `mods.json`.
+- **Atomic config & manifest writes:** `mods.json` is written atomically via `.tmp` + rename/replace in `tools/gen_manifest.py`, server `RefreshFiles()` / `SetProtected()`, and launcher `UpdateModUsage()`; `ServerConfig.toml` (`FlushToFile()`), `Launcher.cfg` (`ConfigSave()`), and `mods/db.json` (`EnableMP()`) follow the same atomic `.tmp` + rename pattern (launcher reads JSON files in binary mode).
 
-When sending the mod list to clients, the server emits `{ file_name, file_size, hash_algorithm: "sha256", hash, protected: true }`. On the launcher (`launcher/src/Network/Resources.cpp`), protected mods are verified locally in `CachingDirectory` (`./Resources` by default) by SHA-256; if missing or mismatched, the launcher reports the exact filename, folder path, and expected `sha256` prefix (`8` hex chars).
+### Mod Download (`SendFile`), Launcher Validation & Updater Hardening
+
+- Server `SendFile` requires the requested filename to exist in `mResourceManager.GetMods()` (case-insensitive match on Windows, exact on Linux) and **rejects** missing or `protected == true` entries (blocking `mods.json` download and Windows case-sensitivity bypass).
+- Before sending, the server verifies `fs::is_regular_file` and that `fs::weakly_canonical(fullPath)` stays strictly inside `fs::weakly_canonical(clientDir)` (blocking symlinks and path traversal). Windows `SendFileToClient` uses a `1 MiB` chunk split; Linux disconnects cleanly if `open()` fails after sending `"AG"`.
+- When sending the mod list to clients, the server emits `{ file_name, file_size, hash_algorithm: "sha256", hash, protected: true }`. On the launcher (`launcher/src/Network/Resources.cpp`), `ParseModInfosFromPacket` validates JSON types, `0 < file_size <= 2 GiB`, 64-char hex `hash`, case-insensitive `.zip`, and plain filenames. Protected mods are verified locally in `CachingDirectory` (`./Resources` by default) by SHA-256; if missing or mismatched, the launcher reports the exact filename, folder path, and expected `sha256` prefix (`8` hex chars). Auto-downloaded mods write to `.tmp` and rename atomically on completion.
+- **Launcher updater transport & rollback:** `HTTP::Get` enforces HTTPS-only URLs and redirects (`CURLOPT_MAXREDIRS = 5`), caps responses at `64 MiB`, and wraps `thread_local CURL*` in RAII. Update asset URLs must start with `https://github.com/`, `https://objects.githubusercontent.com/`, or `https://release-assets.githubusercontent.com/`. During swap, `BeamMP.zip` is backed up to `BeamMP.zip.bak` and restored if replacing `BeamMP-Launcher.exe` fails, temporary exe files are deleted on failure, and `gUpdateSwapMutex` blocks `ExitProcess(0)` until any active swap finishes.
