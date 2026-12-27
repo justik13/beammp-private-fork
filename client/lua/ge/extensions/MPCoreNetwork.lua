@@ -22,6 +22,7 @@ local http = require("socket.http")
 local ltn12 = require("ltn12")
 local stringBuffer = require("string.buffer")
 local sendStringBuff = stringBuffer.new()
+local headerBuf = ffi.new("uint32_t[1]")
 local launcherConnected = false
 local isConnecting = false
 local proxyPort = ""
@@ -73,10 +74,11 @@ local autoJoinDelay = 0
 
 --- Sends data through a TCP socket
 -- @param s string containing the data to send to the launcher
-local function send(data) -- TODO currently the socket keeps retrying indefinitely if timed out, this freezes the game if the launcher is frozen, breaking the loop with offset the header and break the connection, we could maybe buffer data and try again next frame?
+local function send(data) -- TODO if timed out after retry, breaking the loop can offset the header and break the connection; consider buffering data and retrying next frame
 	if TCPLauncherSocket == nop then return end
 
-	local header = ffi.string(ffi.new("uint32_t[?]", 4, #data), 4)
+	headerBuf[0] = #data
+	local header = ffi.string(headerBuf, 4)
 	sendStringBuff:reset():put(header,data)
 	local packet = sendStringBuff:tostring()
 
@@ -94,6 +96,7 @@ local function send(data) -- TODO currently the socket keeps retrying indefinite
 
 				bytes, error, index = TCPLauncherSocket:send(packet)
 			end
+			retries = retries - 1
 		end
 	end
 
@@ -165,10 +168,6 @@ local function disconnectLauncher(reconnect)
 end
 
 
--- This is called everytime we receive a heartbeat from the launcher
-local function receiveLauncherHeartbeat() -- TODO: add some purpose to this function or remove it
-
-end
 -- AA============= LAUNCHER RELATED =============AA
 
 --- Request the launcher opens the url in the users web browser
@@ -343,30 +342,6 @@ local function connectToServer(ip, port, name, skipModWarning)
 	guihooks.trigger('onBeamMPClearChatHistory')
 end
 
---- Parse the map file name into its loadable string form and return it.
---- @param string The Map file
---- @treturn string the maps misFilePath
---- @usage `MPCoreNetwork.parseMapName(<map>)`
---- @todo this needs finishing and using.
-local function parseMapName(map) -- TODO: finish
-	local mapName = string.lower(map)
-	if string.match(mapName, '/(.*).mis') then
-		mapName = string.match(mapName, '/(.*)/') or mapName
-	end
-	mapName = mapName:gsub(' ', '_')
-	mapName = mapName:gsub('levels/', '')
-	mapName = mapName:gsub('info.json', '')
-	mapName = mapName:gsub('.mis', '')
-	mapName = mapName:gsub('/', '')
-	for _,v in pairs(core_levels.getList()) do
-		if string.match(string.lower(v.misFilePath), map) or string.match(string.lower(v.misFilePath), mapName) then
-			log('M', 'loadLevel', 'Found match!')
-			log('M', 'loadLevel', mapName..' matches '..v.misFilePath)
-			return v.misFilePath
-		end
-	end
-end
-
 --- Load the desired map/level by name.
 -- @param map string The Map String
 -- @usage MPCoreNetwork.loadLevel('/levels/gridmap_v2/info.json')
@@ -379,8 +354,6 @@ local function loadLevel(map)
 	spawn.preventPlayerSpawning = true -- don't spawn default vehicle when joining server
 
 	currentServer.map = map
-
-	--local parsedMapName = parseMapName(map)
 
 	if freeroam_freeroam.onPlayerCameraReady ~= nop then -- temp fix for traffic spawning in MP
 		originalFreeroamOnPlayerCameraReady = freeroam_freeroam.onPlayerCameraReady
@@ -618,7 +591,7 @@ end
 --- @param params string The network message content/parameters
 --- @usage `HandleNetwork[<code>]('<params>')`
 local HandleNetwork = {
-	['A'] = function(params) receiveLauncherHeartbeat() end, -- Launcher heartbeat
+	['A'] = nop, -- Launcher heartbeat
 	['B'] = function(params) serverList = params; sendBeamMPInfo() end, -- Server list received
 	['J'] = function(params) promptAutoJoin(params) end, -- Automatic Server Joining
 	['L'] = function(params) setMods(params) status = "LoadingResources" end, --received after sending 'C' packet

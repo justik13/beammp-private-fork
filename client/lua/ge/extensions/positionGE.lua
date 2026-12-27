@@ -45,6 +45,8 @@ local recvPkt = ffi.new("BinaryPosPacket")
 local recvPktBytes = ffi.cast("uint8_t*", recvPkt)
 local timeReqBuf = ffi.new("uint8_t[11]")
 local timeRespBuf = ffi.new("uint64_t[2]")
+local timeReqTsBuf = ffi.new("uint64_t[1]")
+local timeReqRttBuf = ffi.new("uint16_t[1]")
 
 local targetGameSpeed = 1
 local actualSimSpeed = 1
@@ -109,10 +111,10 @@ local function sendTimeSyncRequest()
 	if not MPGameNetwork or not MPGameNetwork.launcherConnected() then return end
 	local tMs = math.floor(nowMs())
 	timeReqBuf[0] = 116 -- 't'
-	local tU64 = ffi.new("uint64_t[1]", tMs)
-	ffi.copy(timeReqBuf + 1, tU64, 8)
-	local rttU16 = ffi.new("uint16_t[1]", math.floor(clamp(clockRttMs, 0, 65535)))
-	ffi.copy(timeReqBuf + 9, rttU16, 2)
+	timeReqTsBuf[0] = tMs
+	ffi.copy(timeReqBuf + 1, timeReqTsBuf, 8)
+	timeReqRttBuf[0] = math.floor(clamp(clockRttMs, 0, 65535))
+	ffi.copy(timeReqBuf + 9, timeReqRttBuf, 2)
 	MPGameNetwork.send(ffi.string(timeReqBuf, 11))
 end
 

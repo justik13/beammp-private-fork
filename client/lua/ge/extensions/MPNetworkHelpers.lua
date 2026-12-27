@@ -4,6 +4,7 @@ local stringBuffer = require("string.buffer")
 local sendStringBuff = stringBuffer.new()
 
 local ffi = require("ffi")
+local lenBuf = ffi.new("uint32_t[1]")
 
 --- Receives a packet from the launcher, prefixed with a 4-byte binary header. Handles errors and partial receives.
 -- Expects `recvState` to be a table of the format:
@@ -32,9 +33,8 @@ M.receive = function(launcherSocket, recvState)
 			return recvState
 		end
 		--local len = ffi.cast("uint32_t*", ffi.new("char[?]", 4, header))[0]
-		local len = ffi.new("uint32_t[1]")
-		ffi.copy(len, header, 4)
-		len = len[0]
+		ffi.copy(lenBuf, header, 4)
+		local len = lenBuf[0]
 		if not len then
 			log('E', 'receive', 'Error: Failed to read header')
 			recvState.state = 'error'
