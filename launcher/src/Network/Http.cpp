@@ -7,6 +7,14 @@
 
 #include "Http.h"
 #include <Logger.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
 #include <curl/curl.h>
 #include <curl/easy.h>
 #include <limits>

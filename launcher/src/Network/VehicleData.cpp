@@ -52,6 +52,10 @@ void TriggerMagicSend() {
         return;
     }
     std::lock_guard lock(gMagicThreadMutex);
+    if (!gUdpLoopActive.load() || Terminate.load()) {
+        gMagicSending.store(false);
+        return;
+    }
     if (gMagicThread.joinable()) {
         gMagicThread.join();
     }
@@ -196,9 +200,9 @@ void UDPClientMain(const std::string& IP, int Port) {
     }
     debug("UDP receive loop done");
 
-    gUdpLoopActive.store(false);
     {
         std::lock_guard lock(gMagicThreadMutex);
+        gUdpLoopActive.store(false);
         if (gMagicThread.joinable()) {
             gMagicThread.join();
         }

@@ -15,6 +15,13 @@
 #include <openssl/evp.h>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
 #include <ws2tcpip.h>
 #elif defined(__linux__)
 #include <arpa/inet.h>
@@ -293,9 +300,6 @@ void AsyncUpdate(std::atomic<uint64_t>& Rcv, uint64_t Size, const std::string& N
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     } while (!Terminate.load() && Rcv.load() < Size);
 }
-
-// MICROSOFT, I DONT CARE, WRITE BETTER CODE
-#undef min
 
 std::vector<char> TCPRcvRaw(SOCKET Sock, std::atomic<uint64_t>& GRcv, uint64_t Size) {
     if (Sock == INVALID_SOCKET) {

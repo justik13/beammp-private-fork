@@ -47,8 +47,6 @@ static void CloseSocketSafe(uint64_t sock) {
     uint64_t expected = sock;
     if (TCPSock.compare_exchange_strong(expected, static_cast<uint64_t>(INVALID_SOCKET))) {
         KillSocket(sock);
-    } else if (expected != static_cast<uint64_t>(INVALID_SOCKET)) {
-        KillSocket(sock);
     }
 }
 

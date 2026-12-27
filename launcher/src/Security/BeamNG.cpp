@@ -5,10 +5,12 @@
 */
 
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <filesystem>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 #include "Utils.h"
 #if defined(_WIN32)
