@@ -417,6 +417,21 @@ local function handleBinaryPos(rawData)
 		senderRttMs = st.senderRttMs,
 		gen = gen,
 	}
+	if not (item.px == item.px and math.abs(item.px) ~= math.huge
+		and item.py == item.py and math.abs(item.py) ~= math.huge
+		and item.pz == item.pz and math.abs(item.pz) ~= math.huge
+		and item.vx == item.vx and math.abs(item.vx) ~= math.huge
+		and item.vy == item.vy and math.abs(item.vy) ~= math.huge
+		and item.vz == item.vz and math.abs(item.vz) ~= math.huge
+		and item.qx == item.qx and math.abs(item.qx) ~= math.huge
+		and item.qy == item.qy and math.abs(item.qy) ~= math.huge
+		and item.qz == item.qz and math.abs(item.qz) ~= math.huge
+		and item.qw == item.qw and math.abs(item.qw) ~= math.huge
+		and item.rvx == item.rvx and math.abs(item.rvx) ~= math.huge
+		and item.rvy == item.rvy and math.abs(item.rvy) ~= math.huge
+		and item.rvz == item.rvz and math.abs(item.rvz) ~= math.huge) then
+		return
+	end
 
 	if isTeleport or genChanged or streamReset then
 		st.ring = {}
