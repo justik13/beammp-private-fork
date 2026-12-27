@@ -97,9 +97,6 @@ TConfig::TConfig(const std::string& ConfigFileName)
         CreateConfigFile();
     }
     if (!mFailed) {
-        if (fs::exists("Server.cfg")) {
-            beammp_warn("An old \"Server.cfg\" file still exists. Please note that this is no longer used. Instead, \"" + std::string(mConfigFileName) + "\" is used. You can safely delete the \"Server.cfg\".");
-        }
         ParseFromFile(mConfigFileName);
     }
 }
@@ -126,7 +123,7 @@ void TConfig::FlushToFile() {
     SetComment(data["General"][StrLogChat.data()].comments(), " Whether to log chat messages in the console / log");
     data["General"][StrDebug.data()] = Application::Settings.getAsBool(Settings::Key::General_Debug);
     data["General"][StrPrivate.data()] = Application::Settings.getAsBool(Settings::Key::General_Private);
-    SetComment(data["General"][StrInformationPacket.data()].comments(), " Whether to allow unconnected clients to get the public server information without joining");
+    SetComment(data["General"][StrInformationPacket.data()].comments(), " Unused in this private fork (kept for LuaAPI compatibility)");
     data["General"][StrInformationPacket.data()] = Application::Settings.getAsBool(Settings::Key::General_InformationPacket);
     data["General"][StrAllowGuests.data()] = Application::Settings.getAsBool(Settings::Key::General_AllowGuests);
     SetComment(data["General"][StrAllowGuests.data()].comments(), " Whether to allow guests");
@@ -271,7 +268,6 @@ void TConfig::ParseFromFile(std::string_view name) {
     if (!mDisableConfig) {
         FlushToFile();
     }
-    // Private fork: AuthKey is not required.
     Application::SetSubsystemStatus("Config", Application::Status::Good);
 }
 

@@ -212,9 +212,7 @@ int BeamMPServerMain(MainArguments Arguments) {
 
     RegisterThread("Main(Waiting)");
 
-    std::set<std::string> IgnoreSubsystems {
-        "UpdateCheck" // Ignore as not to confuse users (non-vital system)
-    };
+    std::set<std::string> IgnoreSubsystems {};
 
     bool FullyStarted = false;
     while (!Shutdown) {

@@ -104,7 +104,9 @@ void UDPClientMain(const std::string& IP, int Port) {
 
     std::string resolvedIp = GetAddr(IP);
     if (resolvedIp.empty() || resolvedIp == "DNS") {
+        const std::string msg = "Не удалось разрешить адрес сервера: " + IP;
         error("UDPClientMain: failed to resolve server address '" + IP + "'");
+        SetUiStatus(msg, true);
         WSACleanup();
         return;
     }
@@ -116,7 +118,9 @@ void UDPClientMain(const std::string& IP, int Port) {
         ToServer->sin_family = AF_INET;
         ToServer->sin_port = htons(Port);
         if (inet_pton(AF_INET, resolvedIp.c_str(), &ToServer->sin_addr) != 1) {
+            const std::string msg = "Некорректный IPv4-адрес сервера: " + resolvedIp;
             error("UDPClientMain: invalid IPv4 address '" + resolvedIp + "'");
+            SetUiStatus(msg, true);
             delete ToServer;
             ToServer = nullptr;
             WSACleanup();

@@ -8,7 +8,7 @@
   - `server/`: убраны обязательный `AuthKey`, heartbeat и запросы к `backend.beammp.com` / `auth.beammp.com` (`/pkToUser`). Вместо них — простой вход по нику (валидация длины и спецсимволов) + опциональный `Password` в `ServerConfig.toml`.
   - `launcher/`: минимальный **GUI-лаунчер на Dear ImGui + DirectX 11** (`BeamMP-Launcher.exe`, без консоли; `--console` для отладки):
     - вкладка **«Подключение»** — Direct Connect (`IP`, `Порт`, `Пароль`, вставка `IP:Порт` прямо в поле `IP`) + **«Избранное»** (закладки, сохраняются в `Launcher.cfg`);
-    - вкладка **«Настройки»** — `Никнейм` (валидация `1–32` без `:,;`), `Папка модов` (диалог выбора и открытие в Проводнике), галочка `Автообновление`, сохранение `Launcher.cfg` и открытие `Launcher.log`;
+    - вкладка **«Настройки»** — `Никнейм` (валидация `1–32` без `:,;`), `Папка модов` (диалог выбора и открытие в Проводнике), галочка `Проверять обновления при запуске`, сохранение `Launcher.cfg` и открытие `Launcher.log`;
     - при клике **«Подключиться»** открывается стандартное стартовое меню `BeamNG.drive.exe` (выбор DX11/DX12/Vulkan как обычно), после чего лаунчер шлёт пакет автоподключения `'J'` и игра сама заходит на сервер; закрытие игры не закрывает лаунчер.
   - Убраны логин через `auth.beammp.com`, `CheckLocalKey()`, старое автообновление, `CheckName()` (переименование exe) и `CheckThumbprint()`. Локальный `BeamMP.zip` рядом с лаунчером автоматически копируется в `mods/multiplayer/BeamMP.zip` (с проверкой SHA-256). Убран `abort()` при пакете `Zp > 500` байт (теперь только предупреждение при `> 1400` байт).
 - **0 МБ тяжёлых модов на VPS (строгий манифест `mods.json`):**
@@ -26,13 +26,13 @@
 - **Этап 3 — задел под трафик и автообновление:**
   - **Unreliable UDP-события для Lua-плагинов:** `TriggerServerEventUnreliable(name, data)` (клиент) и `MP.TriggerClientEventUnreliable(playerId, name, data)` (сервер) — до `1200` байт летят по UDP (буфер приёма на сервере расширен до `2048` байт), крупнее автоматически падают на TCP.
   - **Метаданные сущности:** `MP.SetVehicleMeta(pid, vid, "player"|"traffic"|"prop", ownerId, generation)` и `MP.GetVehicleMeta(pid, vid)`.
-  - **Автообновление с GitHub Releases:** опциональные поля `"AutoUpdate"` (`false` по умолчанию в коде, `true` в шаблоне `templates/Launcher.example.cfg`) и `"UpdateRepo"` (`"justik13/beammp-private-fork"`) в `Launcher.cfg` + job `release` в CI по тегам `v*`. CI вшивает `LAUNCHER_RELEASE_TAG` прямо в `BeamMP-Launcher.exe`, поэтому лаунчер не перекачивает сам себя после обновления и откладывает замену файлов, пока игра запущена или идёт подключение. Проверяет HTTP `2xx`, сигнатуры `PK`/`MZ`, делает откат при ошибке переименования и пишет `version.txt` только при полном успехе.
-  - Локальный HTTP-прокси в `launcher/src/Network/Http.cpp` полностью отвязан от `backend.beammp.com` / `forum.beammp.com`; удалены неиспользуемые `CheckName`, `CheckThumbprint`, `VerifySignature`, старый `CheckForUpdates`.
-- **`v1.0.0` — безопасность, протокол `fork-1` и стабильность:**
-  - **Рукопожатие `fork-1` и защита пароля:** обязательная проверка версии протокола (`fork-1`), `SHA-256` challenge-response аутентификация по одноразовому `nonce` (пароль больше никогда не передаётся по TCP открытым текстом) и per-IP rate-limit (`5` ошибок за `60 с` → блокировка на `60 с`). В `BeamMP-Server --version` теперь выводится тег релиза и версия протокола (`BeamMP-Server v3.9.4 (<tag>, proto fork-1)`).
-  - **Сервер (`server/`):** исправлен лимит TCP-заголовка до аутентификации (`4096` B через явный `IsAuthenticated()`), потокобезопасная отправка `UDPSend` с игнорированием транзиентных ошибок, `O(1)` поиск UDP-клиентов по `unordered_map`, `condition_variable` в `Looper`, ограничение `MissedPacketQueue`, пропущены лишние аллокации на горячем пути `'Zb'` и добавлены юнит-тесты (SHA-256 challenge-response, rate-limiter, `IsAuthenticated`).
-  - **Лаунчер (`launcher/`):** проверка границ TCP-заголовка в `TCPRcv` (`<= 100 MiB`) и 64-битный `SOCKET`, защита `SetupListener()` / `AutoPing` / `ToServer` при переподключениях, удалён устаревший `SyncResources`, добавлена кнопка **«Копировать»** в блоке ошибок GUI (UTF-8 → UTF-16).
-  - **Клиент (`client/`):** исправлен потенциальный бесконечный цикл ретраев в `MPGameNetwork.lua` / `MPCoreNetwork.lua`, добавлена защита `HandleNetwork[code]`, переиспользуются `ffi.new`-буферы для заголовков и `'t'`-пакетов, удалён мёртвый код.
+  - **Проверка обновлений с GitHub Releases (в стиле Antigravity):** опциональные поля `"AutoUpdate"` (`false` по умолчанию в коде, `true` в шаблоне `templates/Launcher.example.cfg`) и `"UpdateRepo"` (`"justik13/beammp-private-fork"`) в `Launcher.cfg` + job `release` в CI по тегам `v*`. При запуске лаунчер только асинхронно проверяет `releases/latest` (без тихого скачивания и перезапуска) и показывает компактную кнопку **«Обновить»** справа вверху на строке вкладок, только если вышла новая версия. По клику скачивает `BeamMP.zip` + `BeamMP-Launcher.exe`, проверяет HTTP `2xx` и сигнатуры `PK`/`MZ`, откладывает замену при запущенной игре и делает откат при ошибке. Версия вшита через `LAUNCHER_RELEASE_TAG` (`ReleaseTag.h`, без `version.txt`).
+  - Удалены неиспользуемые `HTTP::Post`, `HTTP::Download`, `HTTP::StartProxy`, `ProxyPort`, `LinuxPatch`, `CheckName`, `CheckThumbprint`, `VerifySignature`, `CheckForUpdates`, `THeartbeatThread`, `AuthKey`, `[Misc]` и JSON fallback `applyPos`.
+- **`v1.0.0`–`v1.0.3` — протокол `fork-1`, стабильность и чистка легаси:**
+  - **Рукопожатие `fork-1` и защита пароля:** обязательная проверка версии протокола (`fork-1`), `SHA-256` challenge-response аутентификация по одноразовому `nonce` (пароль больше никогда не передаётся по TCP открытым текстом) и per-IP rate-limit (`5` ошибок за `60 с` → блокировка на `60 с`). В `BeamMP-Server --version` выводится тег релиза и версия протокола (`BeamMP-Server v3.9.4 (<tag>, proto fork-1)`).
+  - **Сервер (`server/`):** лимит TCP-заголовка до аутентификации (`4096` B через `IsAuthenticated()`), потокобезопасная отправка `UDPSend` с игнором транзиентных ошибок, `O(1)` поиск UDP-клиентов по `unordered_map`, `condition_variable` в `Looper`, ограничение `MissedPacketQueue`, фикс `DeComp()` (`std::min` + empty-input guard), опции сокета прямо на `Acceptor` + `TCP_NODELAY`, буфер SHA-256 `1 МБ` и детерминированная сортировка модов, ответ `'P'` ровно 1 байт, вычищены `THeartbeatThread`, `'D'`, `'I'`, `HashPassword`, `AuthKey`, `[Misc]` и `UpdateCheck`.
+  - **Лаунчер (`launcher/`):** проверка границ TCP-заголовка в `TCPRcv` (`<= 100 MiB`), цикл `RecvExact` (без короткого чтения `MSG_WAITALL`), `DeComp()` empty-input/cap fix, DNS-резолв в `UDPClientMain`, `curl_easy_reset`, минимум окна `460×380`, защита `SetupListener()` / `AutoPing` / `ToServer`, кнопка **«Копировать»** в блоке ошибок GUI (UTF-8 → UTF-16), кнопка **«Обновить»** справа вверху (URL кэшируются строками вместо всего JSON), вычищены `SyncResources`, `version.txt`, `HTTP::StartProxy`/`Post`/`Download`, `LinuxPatch`, `Build`.
+  - **Клиент (`client/`):** фикс бесконечного цикла ретраев, защита `HandleNetwork[code]`, переиспользование `ffi.new`-буферов, защита `#partialBody` от `nil`, полные NaN/Inf-фильтры (`sendMs`/`pos`/`vel`/`rot`/`rvel` до обновления статистики), `updateUiTimer` `0.016s`, вычищены `applyPos`, `proxyPort`, `makeRequest` и мёртвый код.
   - **Спецификация протокола:** полная документация сетевых форматов (`fork-1`, `'Zb'`, `'t'`, `'u'`, `'J'`, `mods.json`) — см. [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Структура репозитория
@@ -60,7 +60,7 @@ sudo apt update && sudo apt install -y liblua5.3-0
 mkdir -p ~/beammp/Resources/Client ~/beammp/Resources/Server
 # Скопируйте бинарник BeamMP-Server в ~/beammp/ и дайте права:
 chmod +x ~/beammp/BeamMP-Server
-# Первый запуск сгенерирует ServerConfig.toml (AuthKey можно оставить пустым):
+# Первый запуск сгенерирует ServerConfig.toml:
 cd ~/beammp && ./BeamMP-Server
 ```
 
@@ -107,7 +107,6 @@ BeamMP-Private/
     "ServerPassword": "",
     "AutoUpdate": true,
     "UpdateRepo": "justik13/beammp-private-fork",
-    "Build": "Default",
     "CachingDirectory": "./Resources",
     "LastIP": "",
     "LastPort": 30814,

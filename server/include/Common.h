@@ -80,15 +80,6 @@ public:
 
     static inline struct Settings Settings { };
 
-    static std::vector<std::string> GetBackendUrlsInOrder() {
-        return {};
-    }
-
-    static std::string GetServerCheckUrl() { return ""; }
-
-    static std::string GetBackendUrlForAuth() { return ""; }
-    static std::string GetBackendUrlForSocketIO() { return ""; }
-    static void CheckForUpdates();
     static std::array<uint8_t, 3> VersionStrToInts(const std::string& str);
     static bool IsOutdated(const Version& Current, const Version& Newest);
     static bool IsShuttingDown();

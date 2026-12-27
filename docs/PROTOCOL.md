@@ -1,4 +1,4 @@
-# BeamMP Private Fork — Wire Protocol (`fork-1`, v1.0.0)
+# BeamMP Private Fork — Wire Protocol (`fork-1`, v1.0.3)
 
 Concise specification of the custom protocol extensions and wire formats implemented in this repository. All offsets, sizes, and field names match the actual source code.
 
@@ -32,7 +32,7 @@ BeamNG.drive Lua (Windows)
 
 ## 2. `fork-1` Auth Handshake, Version Check & Rate Limit
 
-Server CMake embeds `SERVER_RELEASE_TAG` (default `"v1.0.0"`) and `FORK_PROTOCOL_VERSION` (`"fork-1"`) via `server/cmake/ReleaseTag.h.in` -> `generated/ReleaseTag.h`. `--version` prints:
+Server CMake embeds `SERVER_RELEASE_TAG` (default `"v1.0.3"`) and `FORK_PROTOCOL_VERSION` (`"fork-1"`) via `server/cmake/ReleaseTag.h.in` -> `generated/ReleaseTag.h`. `--version` prints:
 
 ```text
 BeamMP-Server v3.9.4 (<SERVER_RELEASE_TAG>, proto fork-1)

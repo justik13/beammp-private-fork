@@ -7,18 +7,8 @@
 
 #include "Http.h"
 #include <Logger.h>
-#include <Network/network.hpp>
-#include <Startup.h>
-#include <Utils.h>
-#include <cmath>
 #include <curl/curl.h>
 #include <curl/easy.h>
-#include <filesystem>
-#include <fstream>
-#include <httplib.h>
-#include <iostream>
-#include <mutex>
-#include <nlohmann/json.hpp>
 
 
 static size_t CurlWriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
@@ -28,7 +18,6 @@ static size_t CurlWriteCallback(void* contents, size_t size, size_t nmemb, void*
     return size * nmemb;
 }
 
-bool HTTP::isDownload = false;
 std::string HTTP::Get(const std::string& IP, long timeoutSec) {
     std::string Ret;
     static thread_local CURL* curl = curl_easy_init();

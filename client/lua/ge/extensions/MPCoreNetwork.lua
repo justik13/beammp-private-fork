@@ -18,14 +18,11 @@ local ffi = require("ffi")
 -- launcher
 local TCPLauncherSocket = nop -- Launcher socket
 local socket = require('socket')
-local http = require("socket.http")
-local ltn12 = require("ltn12")
 local stringBuffer = require("string.buffer")
 local sendStringBuff = stringBuffer.new()
 local headerBuf = ffi.new("uint32_t[1]")
 local launcherConnected = false
 local isConnecting = false
-local proxyPort = ""
 local socketPartialData
 local launcherVersion = "" -- used only for the server list
 local modVersion = "4.23.2" -- the mod version
@@ -399,40 +396,15 @@ local function loginReceived(params)
 
 	authResult = result
 	authResult.role = authResult.role or "USER"
-	if authResult.username then
-		local res = {}; 
-		local r, code, headers = http.request{
-			url = "http://localhost:".. proxyPort .."/avatar/"..authResult.username, 
-			sink = ltn12.sink.table(res)
-		}; 
-
-		if code == 200 then 
-			authResult.avatar = "data:" .. (headers["content-type"]) .. ";base64," .. MPHelpers.b64encode(table.concat(res))
-		end
-
-		if authResult.role and authResult.role ~= "USER" then
-			local roleInfoTable = MPVehicleGE.getRoleInfoTable()
-			local roleInfo = roleInfoTable[authResult.role]
-			authResult.roleInfo = roleInfo
-			local roleColor = (roleInfo or roleInfoTable["USER"]).backcolor
-			authResult.color = "rgba(" .. roleColor.r .. "," .. roleColor.g .. "," .. roleColor.b .. "," .. (roleColor.a or 127)/255 .. ")"
-		end
+	if authResult.username and authResult.role and authResult.role ~= "USER" then
+		local roleInfoTable = MPVehicleGE.getRoleInfoTable()
+		local roleInfo = roleInfoTable[authResult.role]
+		authResult.roleInfo = roleInfo
+		local roleColor = (roleInfo or roleInfoTable["USER"]).backcolor
+		authResult.color = "rgba(" .. roleColor.r .. "," .. roleColor.g .. "," .. roleColor.b .. "," .. (roleColor.a or 127)/255 .. ")"
 	end
 	
 	guihooks.trigger('onBeamMPAuthReceived', authResult)
-end
-
--- Enable making a http request on demand
-local function makeRequest (e, p, r)
-	local res = {}; 
-	local _, code, headers = http.request{
-		url = "http://localhost:".. proxyPort .."/"..e.."/"..p, 
-		sink = ltn12.sink.table(res)
-	}; 
-	local ret = {}
-	ret["code"] = code
-	ret["body"] = res
-	guihooks.trigger(r, ret)
 end
 
 --- Returns the result from authentication, which includes the user's name, beammp id and role
@@ -810,7 +782,6 @@ M.onClientStartMission = onClientStartMission
 M.onWorldReadyState    = onWorldReadyState
 -- UI
 M.openURL              = openURL
-M.makeRequest          = makeRequest
 M.sendBeamMPInfo       = sendBeamMPInfo
 M.requestPlayers       = requestPlayers
 M.requestServerList    = requestServerList
