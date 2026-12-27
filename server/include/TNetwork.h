@@ -23,9 +23,54 @@
 #include "TConnectionLimiter.h"
 #include "TResourceManager.h"
 #include "TServer.h"
+#include <atomic>
 #include <boost/asio/ip/udp.hpp>
+#include <chrono>
+#include <span>
+#include <string_view>
 
 struct TConnection;
+
+class AuthRateLimiter {
+public:
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+
+    explicit AuthRateLimiter(
+        size_t maxFailures = 5,
+        std::chrono::seconds window = std::chrono::seconds(60),
+        std::chrono::seconds cooldown = std::chrono::seconds(60),
+        size_t maxEntries = 4096);
+
+    [[nodiscard]] std::optional<std::chrono::seconds> CheckBlocked(
+        const std::string& ip,
+        TimePoint now = Clock::now());
+
+    [[nodiscard]] std::optional<std::chrono::seconds> RecordFailure(
+        const std::string& ip,
+        TimePoint now = Clock::now());
+
+    void Reset(const std::string& ip);
+    [[nodiscard]] size_t EntryCount() const;
+
+private:
+    struct Entry {
+        size_t failures = 0;
+        TimePoint windowStart {};
+        TimePoint blockedUntil {};
+    };
+
+    void PruneLocked(TimePoint now);
+    static std::chrono::seconds RemainingSeconds(TimePoint until, TimePoint now);
+
+    const size_t mMaxFailures;
+    const std::chrono::seconds mWindow;
+    const std::chrono::seconds mCooldown;
+    const size_t mMaxEntries;
+
+    mutable std::mutex mMutex;
+    std::unordered_map<std::string, Entry> mEntries;
+};
 
 class TNetwork {
 public:
@@ -43,7 +88,7 @@ public:
     void Identify(TConnection&& client, TConnectionLimiter::TGuard&&);
     std::shared_ptr<TClient> Authentication(TConnection&& ClientConnection);
     void SyncResources(TClient& c);
-    [[nodiscard]] bool UDPSend(TClient& Client, std::vector<uint8_t> Data);
+    [[nodiscard]] bool UDPSend(TClient& Client, const std::vector<uint8_t>& Data);
     void SendToAll(TClient* c, const std::vector<uint8_t>& Data, bool Self, bool Rel);
     void UpdatePlayer(TClient& Client);
     boost::system::error_code ReadWithTimeout(boost::asio::ip::tcp::socket& Socket, void* Buf, size_t Len, std::chrono::steady_clock::duration Timeout);
@@ -63,13 +108,22 @@ private:
     std::thread mUDPThread;
     std::thread mTCPThread;
     std::mutex mOpenIDMutex;
+    std::mutex mUDPSendMutex;
+    std::atomic<int64_t> mLastUdpWarnMs { 0 };
+    std::atomic<uint64_t> mSuppressedUdpWarns { 0 };
+    mutable std::mutex mClientsByIdMutex;
+    std::unordered_map<int, std::weak_ptr<TClient>> mClientsById;
     TConnectionLimiter mConnectionLimiter;
+    AuthRateLimiter mAuthRateLimiter;
 
+    void RegisterClientId(int id, const std::shared_ptr<TClient>& client);
+    void UnregisterClientId(int id, const TClient* expected);
+    [[nodiscard]] std::shared_ptr<TClient> FindClientById(int id);
     std::vector<uint8_t> UDPRcvFromClient(boost::asio::ip::udp::endpoint& ClientEndpoint);
     void OnConnect(const std::weak_ptr<TClient>& c);
     void TCPClient(const std::weak_ptr<TClient>& c);
     void Looper(const std::weak_ptr<TClient>& c);
-    int OpenID();
+    int OpenID(const std::shared_ptr<TClient>& Client);
     void OnDisconnect(const std::weak_ptr<TClient>& ClientPtr);
     void Parse(TClient& c, const std::vector<uint8_t>& Packet);
     void SendFile(TClient& c, const std::string& Name);
@@ -79,4 +133,8 @@ private:
 };
 
 std::string HashPassword(const std::string& str);
+std::string BytesToLowerHex(std::span<const uint8_t> bytes);
+bool IsLowerHex64(std::string_view s);
+std::string ComputeChallengeResponseHex(std::string_view nonceHex, std::string_view password);
+bool VerifyChallengeResponse(std::string_view nonceHex, std::string_view expectedPassword, std::string_view providedHex);
 std::vector<uint8_t> StringToVector(const std::string& Str);

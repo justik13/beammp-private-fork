@@ -196,10 +196,9 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
     std::any Res;
     char Code = Packet.at(0);
 
-    std::string StringPacket(reinterpret_cast<const char*>(Packet.data()), Packet.size());
-
     // V to Y
     if (Code <= 89 && Code >= 86) {
+        std::string StringPacket(reinterpret_cast<const char*>(Packet.data()), Packet.size());
         int PID = -1;
         int VID = -1;
 
@@ -233,7 +232,9 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
             Packet.erase(Packet.end() - 2,Packet.end());
             auto Data = Packet;
 
-            beammp_debugf("Sending server time {} to client  '{}' ({}), client time: {}", Time, LockedClient->GetName(), LockedClient->GetID(), reinterpret_cast<uint64_t>(Data.data()));
+            uint64_t ClientTime = 0;
+            std::memcpy(&ClientTime, Data.data() + 1, sizeof(uint64_t));
+            beammp_debugf("Sending server time {} to client '{}' ({}), client time: {}", Time, LockedClient->GetName(), LockedClient->GetID(), ClientTime);
 
             Data.insert(Data.end(), ServerTime.begin(), ServerTime.end());
 
@@ -267,7 +268,7 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
         if (Packet.size() > 1000) {
             beammp_debug(("Received data from: ") + LockedClient->GetName() + (" Size: ") + std::to_string(Packet.size()));
         }
-        ParseVehicle(*LockedClient, StringPacket, Network);
+        ParseVehicle(*LockedClient, std::string(reinterpret_cast<const char*>(Packet.data()), Packet.size()), Network);
         return;
     case 'C': {
         if (udp) {
@@ -318,11 +319,11 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
             beammp_debugf("Received 'E' packet over UDP from client '{}' ({}), ignoring it", LockedClient->GetName(), LockedClient->GetID());
             return;
         }
-        HandleEvent(*LockedClient, StringPacket);
+        HandleEvent(*LockedClient, std::string(reinterpret_cast<const char*>(Packet.data()), Packet.size()));
         return;
     case 'u':
         // Unreliable plugin event: accepted over UDP or TCP (fallback for >MTU payloads)
-        HandleEvent(*LockedClient, StringPacket);
+        HandleEvent(*LockedClient, std::string(reinterpret_cast<const char*>(Packet.data()), Packet.size()));
         return;
     case 'N':
         Network.SendToAll(LockedClient.get(), Packet, false, true);
@@ -353,20 +354,14 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
             PPSMonitor.IncrementInternalPPS();
             Network.SendToAll(LockedClient.get(), Packet, false, false);
 
-            const double timSec = pkt.sendMs / 1000.0;
-            const double pingSec = static_cast<double>(pkt.senderRttMs) / 1000.0;
-            LockedClient->SetCarPosition(vidInt, fmt::format(
-                "{{\"pos\":[{:.4f},{:.4f},{:.4f}],\"vel\":[{:.4f},{:.4f},{:.4f}],\"rot\":[{:.5f},{:.5f},{:.5f},{:.5f}],\"rvel\":[{:.4f},{:.4f},{:.4f}],\"tim\":{:.4f},\"ping\":{:.4f}}}",
-                pkt.pos[0], pkt.pos[1], pkt.pos[2],
-                pkt.vel[0], pkt.vel[1], pkt.vel[2],
-                pkt.rot[0], pkt.rot[1], pkt.rot[2], pkt.rot[3],
-                pkt.rvel[0], pkt.rvel[1], pkt.rvel[2],
-                timSec, pingSec));
+            // Store binary snapshot directly; JSON is formatted lazily in GetCarPositionRaw().
+            LockedClient->SetCarPositionBinary(vidInt, pkt);
             return;
         }
 
         PPSMonitor.IncrementInternalPPS();
 
+        std::string StringPacket(reinterpret_cast<const char*>(Packet.data()), Packet.size());
         int PID = -1;
         int VID = -1;
 

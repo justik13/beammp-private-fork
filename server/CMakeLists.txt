@@ -89,12 +89,23 @@ set(PRJ_SOURCES
 
 find_package(Lua REQUIRED)
 
+set(SERVER_RELEASE_TAG "v1.0.0" CACHE STRING "Embedded server release tag")
+string(REGEX REPLACE "^\"|\"$" "" SERVER_RELEASE_TAG "${SERVER_RELEASE_TAG}")
+if (SERVER_RELEASE_TAG STREQUAL "")
+    set(SERVER_RELEASE_TAG "v1.0.0")
+endif()
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseTag.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/ReleaseTag.h"
+    @ONLY
+)
+
 # set the source file containing main()
 set(PRJ_MAIN src/main.cpp)
 # set the source file containing the test's main
 set(PRJ_TEST_MAIN test/test_main.cpp)
 # set include paths not part of libraries
-set(PRJ_INCLUDE_DIRS ${LUA_INCLUDE_DIR})
+set(PRJ_INCLUDE_DIRS ${LUA_INCLUDE_DIR} "${CMAKE_CURRENT_BINARY_DIR}/generated")
 # set compile features (e.g. standard version)
 set(PRJ_COMPILE_FEATURES cxx_std_20)
 # set #defines (test enable/disable not included here)

@@ -21,6 +21,7 @@
 #include "Common.h"
 #include "Http.h"
 #include "LuaAPI.h"
+#include "ReleaseTag.h"
 #include "Settings.h"
 #include "SignalHandling.h"
 #include "TConfig.h"
@@ -108,7 +109,7 @@ int BeamMPServerMain(MainArguments Arguments) {
         return 0;
     }
     if (Parser.FoundArgument({ "version" })) {
-        Application::Console().WriteRaw("BeamMP-Server v" + Application::ServerVersionString());
+        Application::Console().WriteRaw("BeamMP-Server v" + Application::ServerVersionString() + " (" SERVER_RELEASE_TAG ", proto " FORK_PROTOCOL_VERSION ")");
         return 0;
     }
 

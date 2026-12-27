@@ -21,6 +21,7 @@
 #include "Common.h"
 #include "Env.h"
 #include "LuaAPI.h"
+#include "ReleaseTag.h"
 #include "TConnectionLimiter.h"
 #include "THeartbeatThread.h"
 #include "TLuaEngine.h"
@@ -29,6 +30,7 @@
 #include <CustomAssert.h>
 #include <Http.h>
 #include <array>
+#include <cerrno>
 #include <boost/asio/bind_executor.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/address_v4.hpp>
@@ -39,8 +41,11 @@
 #include <condition_variable>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <memory>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <variant>
 #include <zlib.h>
@@ -66,6 +71,213 @@ static const uint8_t MAX_CONCURRENT_CONNECTIONS = []() -> uint8_t {
     return 10;
 }();
 static constexpr uint8_t READ_TIMEOUT_S = 10; // seconds
+
+AuthRateLimiter::AuthRateLimiter(
+    size_t maxFailures,
+    std::chrono::seconds window,
+    std::chrono::seconds cooldown,
+    size_t maxEntries)
+    : mMaxFailures(std::max<size_t>(1, maxFailures))
+    , mWindow(window)
+    , mCooldown(cooldown)
+    , mMaxEntries(std::max<size_t>(1, maxEntries)) { }
+
+std::chrono::seconds AuthRateLimiter::RemainingSeconds(TimePoint until, TimePoint now) {
+    if (until <= now) {
+        return std::chrono::seconds(0);
+    }
+    const auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count();
+    return std::chrono::seconds(std::max<int64_t>(1, (remMs + 999) / 1000));
+}
+
+void AuthRateLimiter::PruneLocked(TimePoint now) {
+    for (auto it = mEntries.begin(); it != mEntries.end();) {
+        const bool blockExpired = it->second.blockedUntil <= now;
+        const bool windowExpired = (now - it->second.windowStart) >= mWindow;
+        if (blockExpired && (it->second.failures == 0 || windowExpired)) {
+            it = mEntries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    while (mEntries.size() >= mMaxEntries) {
+        auto oldest = mEntries.begin();
+        for (auto it = std::next(mEntries.begin()); it != mEntries.end(); ++it) {
+            const TimePoint oldestTs = (oldest->second.blockedUntil > oldest->second.windowStart)
+                ? oldest->second.blockedUntil
+                : oldest->second.windowStart;
+            const TimePoint curTs = (it->second.blockedUntil > it->second.windowStart)
+                ? it->second.blockedUntil
+                : it->second.windowStart;
+            if (curTs < oldestTs) {
+                oldest = it;
+            }
+        }
+        mEntries.erase(oldest);
+    }
+}
+
+std::optional<std::chrono::seconds> AuthRateLimiter::CheckBlocked(const std::string& ip, TimePoint now) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    auto it = mEntries.find(ip);
+    if (it == mEntries.end()) {
+        return std::nullopt;
+    }
+    if (it->second.blockedUntil > now) {
+        return RemainingSeconds(it->second.blockedUntil, now);
+    }
+    if (it->second.failures == 0 || (now - it->second.windowStart) >= mWindow) {
+        mEntries.erase(it);
+    }
+    return std::nullopt;
+}
+
+std::optional<std::chrono::seconds> AuthRateLimiter::RecordFailure(const std::string& ip, TimePoint now) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (mEntries.find(ip) == mEntries.end() && mEntries.size() >= mMaxEntries) {
+        PruneLocked(now);
+    }
+    auto [it, inserted] = mEntries.try_emplace(ip);
+    auto& entry = it->second;
+    if (inserted) {
+        entry.failures = 1;
+        entry.windowStart = now;
+        entry.blockedUntil = TimePoint {};
+    } else if (entry.blockedUntil > now) {
+        return RemainingSeconds(entry.blockedUntil, now);
+    } else if (entry.failures == 0 || (now - entry.windowStart) >= mWindow) {
+        entry.failures = 1;
+        entry.windowStart = now;
+        entry.blockedUntil = TimePoint {};
+    } else {
+        ++entry.failures;
+    }
+
+    if (entry.failures >= mMaxFailures) {
+        entry.failures = 0;
+        entry.windowStart = now;
+        entry.blockedUntil = now + mCooldown;
+        return RemainingSeconds(entry.blockedUntil, now);
+    }
+    return std::nullopt;
+}
+
+void AuthRateLimiter::Reset(const std::string& ip) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    mEntries.erase(ip);
+}
+
+size_t AuthRateLimiter::EntryCount() const {
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mEntries.size();
+}
+
+std::string BytesToLowerHex(std::span<const uint8_t> bytes) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (uint8_t b : bytes) {
+        out.push_back(kHex[(b >> 4) & 0x0Fu]);
+        out.push_back(kHex[b & 0x0Fu]);
+    }
+    return out;
+}
+
+bool IsLowerHex64(std::string_view s) {
+    if (s.size() != 64) {
+        return false;
+    }
+    for (char ch : s) {
+        const bool isDigit = (ch >= '0' && ch <= '9');
+        const bool isLowerHex = (ch >= 'a' && ch <= 'f');
+        if (!isDigit && !isLowerHex) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string ComputeChallengeResponseHex(std::string_view nonceHex, std::string_view password) {
+    std::string input;
+    input.reserve(nonceHex.size() + 1 + password.size());
+    input.append(nonceHex);
+    input.push_back(':');
+    input.append(password);
+
+    std::array<uint8_t, 32> digest {};
+    unsigned int digestLen = 0;
+    if (EVP_Digest(input.data(), input.size(), digest.data(), &digestLen, EVP_sha256(), nullptr) != 1 || digestLen != digest.size()) {
+        return {};
+    }
+    return BytesToLowerHex(digest);
+}
+
+bool VerifyChallengeResponse(std::string_view nonceHex, std::string_view expectedPassword, std::string_view providedHex) {
+    if (!IsLowerHex64(nonceHex) || !IsLowerHex64(providedHex)) {
+        return false;
+    }
+    const std::string expectedHex = ComputeChallengeResponseHex(nonceHex, expectedPassword);
+    if (expectedHex.size() != 64) {
+        return false;
+    }
+    return CRYPTO_memcmp(expectedHex.data(), providedHex.data(), 64) == 0;
+}
+
+void TNetwork::RegisterClientId(int id, const std::shared_ptr<TClient>& client) {
+    if (id < 0 || !client) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mClientsByIdMutex);
+    mClientsById[id] = client;
+}
+
+void TNetwork::UnregisterClientId(int id, const TClient* expected) {
+    if (id < 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mClientsByIdMutex);
+    auto it = mClientsById.find(id);
+    if (it == mClientsById.end()) {
+        return;
+    }
+    auto locked = it->second.lock();
+    if (!locked || locked.get() == expected) {
+        mClientsById.erase(it);
+    }
+}
+
+std::shared_ptr<TClient> TNetwork::FindClientById(int id) {
+    std::lock_guard<std::mutex> lock(mClientsByIdMutex);
+    auto it = mClientsById.find(id);
+    if (it == mClientsById.end()) {
+        return nullptr;
+    }
+    auto locked = it->second.lock();
+    if (!locked) {
+        mClientsById.erase(it);
+    }
+    return locked;
+}
+
+static bool IsTransientUdpSendError(const boost::system::error_code& ec) {
+    if (ec == boost::asio::error::would_block
+        || ec == boost::asio::error::connection_reset
+        || ec == boost::asio::error::connection_refused
+        || ec == boost::asio::error::host_unreachable
+        || ec == boost::asio::error::network_unreachable) {
+        return true;
+    }
+    const int val = ec.value();
+#ifdef BEAMMP_WINDOWS
+    return val == WSAEWOULDBLOCK || val == WSAECONNRESET || val == WSAECONNREFUSED || val == WSAEHOSTUNREACH || val == WSAENETUNREACH;
+#else
+    return val == EAGAIN
+#if defined(EWOULDBLOCK) && (EWOULDBLOCK != EAGAIN)
+        || val == EWOULDBLOCK
+#endif
+        || val == ECONNREFUSED || val == EHOSTUNREACH || val == ENETUNREACH;
+#endif
+}
 
 std::vector<uint8_t> StringToVector(const std::string& Str) {
     return std::vector<uint8_t>(Str.data(), Str.data() + Str.size());
@@ -176,57 +388,45 @@ void TNetwork::UDPServerMain() {
                 continue;
             }
             if (Data.size() == 1 && Data.at(0) == 'P') {
+                std::lock_guard<std::mutex> SendLock(mUDPSendMutex);
                 mUDPSock.send_to(boost::asio::const_buffer("P", 1), remote_client_ep, { }, ec);
                 // ignore errors
                 (void)ec;
                 continue;
             }
-            auto Pos = std::find(Data.begin(), Data.end(), ':');
-            if (Pos > Data.begin() + 2) {
+            if (Data.size() < 2 || Data.at(1) != ':') {
                 continue;
             }
-            uint8_t ID = uint8_t(Data.at(0)) - 1;
-            mServer.ForEachClient([&](std::weak_ptr<TClient> ClientPtr) -> bool {
-                std::shared_ptr<TClient> Client;
-                {
-                    ReadLock Lock(mServer.GetClientMutex());
-                    if (auto Locked = ClientPtr.lock()) {
-                        Client = std::move(Locked);
-                    } else
-                        return true;
+            const uint8_t ID = static_cast<uint8_t>(static_cast<uint8_t>(Data.at(0)) - 1u);
+            auto Client = FindClientById(static_cast<int>(ID));
+            if (!Client) {
+                continue;
+            }
+            if (Client->GetUDPAddr() == boost::asio::ip::udp::endpoint { } && !Client->IsUDPConnected() && !Client->GetMagic().empty()) {
+                if (Data.size() != 66) {
+                    beammp_debugf("Invalid size for UDP value. IP: {} ID: {}", remote_client_ep.address().to_string(), ID);
+                    continue;
                 }
 
-                if (Client->GetID() == ID) {
-                    if (Client->GetUDPAddr() == boost::asio::ip::udp::endpoint { } && !Client->IsUDPConnected() && !Client->GetMagic().empty()) {
-                        if (Data.size() != 66) {
-                            beammp_debugf("Invalid size for UDP value. IP: {} ID: {}", remote_client_ep.address().to_string(), ID);
-                            return false;
-                        }
+                const std::vector Magic(Data.begin() + 2, Data.end());
 
-                        const std::vector Magic(Data.begin() + 2, Data.end());
-
-                        if (Magic != Client->GetMagic()) {
-                            beammp_debugf("Invalid value for UDP IP: {} ID: {}", remote_client_ep.address().to_string(), ID);
-                            return false;
-                        }
-
-                        Client->SetMagic({ });
-                        Client->SetUDPAddr(remote_client_ep);
-                        Client->SetIsUDPConnected(true);
-                        return false;
-                    }
-
-                    if (Client->GetUDPAddr() == remote_client_ep) {
-                        Data.erase(Data.begin(), Data.begin() + 2);
-                        mServer.GlobalParser(ClientPtr, std::move(Data), mPPSMonitor, *this, true);
-                    } else {
-                        beammp_debugf("Ignored UDP packet for Client {} due to remote address mismatch. Source: {}, Client: {}", ID, remote_client_ep.address().to_string(), Client->GetUDPAddr().address().to_string());
-                        return false;
-                    }
+                if (Magic != Client->GetMagic()) {
+                    beammp_debugf("Invalid value for UDP IP: {} ID: {}", remote_client_ep.address().to_string(), ID);
+                    continue;
                 }
 
-                return true;
-            });
+                Client->SetMagic({ });
+                Client->SetUDPAddr(remote_client_ep);
+                Client->SetIsUDPConnected(true);
+                continue;
+            }
+
+            if (Client->GetUDPAddr() == remote_client_ep) {
+                Data.erase(Data.begin(), Data.begin() + 2);
+                mServer.GlobalParser(Client, std::move(Data), mPPSMonitor, *this, true);
+            } else {
+                beammp_debugf("Ignored UDP packet for Client {} due to remote address mismatch. Source: {}, Client: {}", ID, remote_client_ep.address().to_string(), Client->GetUDPAddr().address().to_string());
+            }
         } catch (const std::exception& e) {
             beammp_warnf("Failed to receive/parse packet via UDP: {}", e.what());
         }
@@ -321,7 +521,14 @@ void TNetwork::TCPServerMain() {
 namespace json = rapidjson;
 
 void TNetwork::Identify(TConnection&& RawConnection, TConnectionLimiter::TGuard&& Guard) {
+    (void)Guard;
     RegisterThreadAuto();
+    if (Application::IsShuttingDown()) {
+        boost::system::error_code closeEc;
+        RawConnection.Socket.shutdown(socket_base::shutdown_both, closeEc);
+        RawConnection.Socket.close(closeEc);
+        return;
+    }
     char Code;
 
     boost::system::error_code ec = ReadWithTimeout(RawConnection, &Code, 1, std::chrono::seconds(READ_TIMEOUT_S));
@@ -352,21 +559,25 @@ void TNetwork::Identify(TConnection&& RawConnection, TConnectionLimiter::TGuard&
             std::memcpy(ToSend.data(), &Size, sizeof(Size));
             std::memcpy(ToSend.data() + sizeof(Size), Data.data(), Data.size());
 
-            boost::system::error_code ec;
-            boost::asio::write(RawConnection.Socket, boost::asio::buffer(ToSend), ec);
+            boost::system::error_code writeEc;
+            boost::asio::write(RawConnection.Socket, boost::asio::buffer(ToSend), writeEc);
         } else {
             beammp_errorf("Invalid code got in Identify: '{}'", Code);
         }
     } catch (const std::exception& e) {
         beammp_errorf("Error during handling of code {} - client left in invalid state, closing socket: {}", Code, e.what());
-        boost::system::error_code ec;
-        RawConnection.Socket.shutdown(boost::asio::socket_base::shutdown_both, ec);
-        if (ec) {
-            beammp_debugf("Failed to shutdown client socket: {}", ec.message());
-        }
-        RawConnection.Socket.close(ec);
-        if (ec) {
-            beammp_debugf("Failed to close client socket: {}", ec.message());
+        if (Client) {
+            DisconnectClient(*Client, "Exception during Identify");
+        } else {
+            boost::system::error_code closeEc;
+            RawConnection.Socket.shutdown(boost::asio::socket_base::shutdown_both, closeEc);
+            if (closeEc) {
+                beammp_debugf("Failed to shutdown client socket: {}", closeEc.message());
+            }
+            RawConnection.Socket.close(closeEc);
+            if (closeEc) {
+                beammp_debugf("Failed to close client socket: {}", closeEc.message());
+            }
         }
     }
 }
@@ -382,14 +593,16 @@ std::string HashPassword(const std::string& str) {
 
 std::shared_ptr<TClient> TNetwork::Authentication(TConnection&& RawConnection) {
     auto Client = CreateClient(std::move(RawConnection.Socket));
-    std::string ip = "";
-    if (RawConnection.SockAddr.address().to_v6().is_v4_mapped()) {
-        ip = boost::asio::ip::make_address_v4(ip::v4_mapped_t::v4_mapped, RawConnection.SockAddr.address().to_v6()).to_string();
+    std::string ip;
+    const auto addr = RawConnection.SockAddr.address();
+    const bool isV4MappedV6 = addr.is_v6() && addr.to_v6().is_v4_mapped();
+    if (isV4MappedV6) {
+        ip = boost::asio::ip::make_address_v4(ip::v4_mapped_t::v4_mapped, addr.to_v6()).to_string();
     } else {
-        ip = RawConnection.SockAddr.address().to_string();
+        ip = addr.to_string();
     }
     Client->SetIdentifier("ip", ip);
-    beammp_tracef("This thread is ip {} ({})", ip, RawConnection.SockAddr.address().to_v6().is_v4_mapped() ? "IPv4 mapped IPv6" : "IPv6");
+    beammp_tracef("This thread is ip {} ({})", ip, isV4MappedV6 ? "IPv4 mapped IPv6" : (addr.is_v6() ? "IPv6" : "IPv4"));
 
     if (Application::GetSubsystemStatuses().at("Main") == Application::Status::Starting) {
         ClientKick(*Client, "The server is still starting, please try joining again later.");
@@ -421,8 +634,29 @@ std::shared_ptr<TClient> TNetwork::Authentication(TConnection&& RawConnection) {
         return nullptr;
     }
 
-    if (!TCPSend(*Client, StringToVector("A"))) { // changed to A for Accepted version
-        // TODO: handle
+    if (auto retryAfter = mAuthRateLimiter.CheckBlocked(ip)) {
+        beammp_warnf("Auth rate-limited IP {} for {}s", ip, retryAfter->count());
+        ClientKick(*Client, fmt::format("Too many failed authentication attempts. Try again in {}s.", retryAfter->count()));
+        return nullptr;
+    }
+
+    std::array<uint8_t, 32> nonceBytes {};
+    if (RAND_bytes(nonceBytes.data(), static_cast<int>(nonceBytes.size())) != 1) {
+        beammp_errorf("RAND_bytes failed generating auth nonce (err {})", ERR_get_error());
+        ClientKick(*Client, "Internal server authentication error");
+        return nullptr;
+    }
+    const std::string serverNonce = BytesToLowerHex(nonceBytes);
+    const std::string ExpectedPass = Application::Settings.getAsString(Settings::Key::General_Password);
+    const bool passwordRequired = !ExpectedPass.empty();
+
+    nlohmann::json challenge = {
+        { "proto", FORK_PROTOCOL_VERSION },
+        { "nonce", serverNonce },
+        { "pw", passwordRequired }
+    };
+    if (!TCPSend(*Client, StringToVector("A" + challenge.dump()))) {
+        return nullptr;
     }
 
     Data = TCPRcv(*Client, true);
@@ -444,8 +678,19 @@ std::shared_ptr<TClient> TNetwork::Authentication(TConnection&& RawConnection) {
     }
 
     nlohmann::json AuthPayload = nlohmann::json::parse(RawAuth, nullptr, false);
-    if (AuthPayload.is_discarded() || !AuthPayload.is_object() || !AuthPayload.contains("u") || !AuthPayload["u"].is_string()) {
-        ClientKick(*Client, "Invalid auth payload (expected JSON {\"u\",\"p\"})!");
+    if (AuthPayload.is_discarded() || !AuthPayload.is_object()) {
+        ClientKick(*Client, "Invalid auth payload (expected JSON object)!");
+        return nullptr;
+    }
+
+    if (!AuthPayload.contains("proto") || !AuthPayload["proto"].is_string()
+        || AuthPayload["proto"].get<std::string>() != FORK_PROTOCOL_VERSION) {
+        ClientKick(*Client, fmt::format("Protocol version mismatch: server requires {} (please update your launcher).", FORK_PROTOCOL_VERSION));
+        return nullptr;
+    }
+
+    if (!AuthPayload.contains("u") || !AuthPayload["u"].is_string()) {
+        ClientKick(*Client, "Invalid auth payload (missing nickname)!");
         return nullptr;
     }
 
@@ -473,14 +718,21 @@ std::shared_ptr<TClient> TNetwork::Authentication(TConnection&& RawConnection) {
         return nullptr;
     }
 
-    std::string ProvidedPass;
-    if (AuthPayload.contains("p") && AuthPayload["p"].is_string()) {
-        ProvidedPass = AuthPayload["p"].get<std::string>();
-    }
-    std::string ExpectedPass = Application::Settings.getAsString(Settings::Key::General_Password);
-    if (!ExpectedPass.empty() && ProvidedPass != ExpectedPass) {
-        ClientKick(*Client, "Invalid server password!");
-        return nullptr;
+    if (passwordRequired) {
+        std::string ProvidedHash;
+        if (AuthPayload.contains("h") && AuthPayload["h"].is_string()) {
+            ProvidedHash = AuthPayload["h"].get<std::string>();
+        }
+        if (!VerifyChallengeResponse(serverNonce, ExpectedPass, ProvidedHash)) {
+            if (auto retryAfter = mAuthRateLimiter.RecordFailure(ip)) {
+                beammp_warnf("IP {} locked out for {}s after repeated auth failures", ip, retryAfter->count());
+                ClientKick(*Client, fmt::format("Too many failed authentication attempts. Try again in {}s.", retryAfter->count()));
+            } else {
+                ClientKick(*Client, "Invalid server password!");
+            }
+            return nullptr;
+        }
+        mAuthRateLimiter.Reset(ip);
     }
 
     Client->SetName(Nickname);
@@ -562,6 +814,11 @@ std::shared_ptr<TClient> TNetwork::Authentication(TConnection&& RawConnection) {
     LuaAPI::MP::Engine->ReportErrors(PostFutures);
 
     if (!NotAllowed && !NotAllowedWithReason) {
+        if (Application::IsShuttingDown()) {
+            ClientKick(*Client, "Server shutting down");
+            return nullptr;
+        }
+        Client->SetAuthenticated(true);
         beammp_info("Identification success");
         mServer.InsertClient(Client);
         TCPClient(Client);
@@ -643,11 +900,10 @@ std::vector<uint8_t> TNetwork::TCPRcv(TClient& c, bool WithTimeout) {
     }
 
     std::vector<uint8_t> Data;
-    // TODO: This is arbitrary, this needs to be handled another way
-    bool isUnauthenticated = c.GetName().empty();
-    int32_t maxHeaderSize = isUnauthenticated ? 4096 : int32_t(100 * MB);
-    if (Header < maxHeaderSize) {
-        Data.resize(Header);
+    const bool isUnauthenticated = !c.IsAuthenticated();
+    const int32_t maxHeaderSize = isUnauthenticated ? 4096 : static_cast<int32_t>(100 * MB);
+    if (Header <= maxHeaderSize) {
+        Data.resize(static_cast<size_t>(Header));
     } else {
         ClientKick(c, "Header size limit exceeded");
         beammp_warn("Client " + c.GetName() + " (" + std::to_string(c.GetID()) + ") sent header larger than expected - assuming malicious intent and disconnecting the client.");
@@ -716,7 +972,7 @@ void TNetwork::DisconnectClient(TClient& c, const std::string& R) {
 
 void TNetwork::Looper(const std::weak_ptr<TClient>& c) {
     RegisterThreadAuto();
-    while (true) {
+    while (!Application::IsShuttingDown()) {
         auto Client = c.lock();
         if (!Client) {
             break;
@@ -725,30 +981,30 @@ void TNetwork::Looper(const std::weak_ptr<TClient>& c) {
             beammp_debug("client is disconnected, breaking client loop");
             break;
         }
-        if (!Client->IsSyncing() && Client->IsSynced() && Client->MissedPacketQueueSize() != 0) {
-            // debug("sending " + std::to_string(Client->MissedPacketQueueSize()) + " queued packets");
-            while (Client->MissedPacketQueueSize() > 0) {
-                std::vector<uint8_t> QData { };
-                { // locked context
-                    std::unique_lock lock(Client->MissedPacketQueueMutex());
-                    if (Client->MissedPacketQueueSize() <= 0) {
-                        break;
-                    }
-                    QData = Client->MissedPacketQueue().front();
-                    Client->MissedPacketQueue().pop();
-                } // end locked context
-                // beammp_debug("sending a missed packet: " + QData);
-                if (!TCPSend(*Client, QData, true)) {
-                    DisconnectClient(Client, "Failed to TCPSend while clearing the missed packet queue");
-                    std::unique_lock lock(Client->MissedPacketQueueMutex());
-                    while (!Client->MissedPacketQueue().empty()) {
-                        Client->MissedPacketQueue().pop();
-                    }
-                    break;
-                }
+        std::vector<uint8_t> QData;
+        {
+            std::unique_lock lock(Client->MissedPacketQueueMutex());
+            Client->MissedPacketQueueCV().wait_for(lock, std::chrono::milliseconds(250), [&] {
+                return Application::IsShuttingDown()
+                    || Client->IsDisconnected()
+                    || (!Client->IsSyncing() && Client->IsSynced() && !Client->MissedPacketQueue().empty());
+            });
+            if (Application::IsShuttingDown() || Client->IsDisconnected()) {
+                break;
             }
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (Client->IsSyncing() || !Client->IsSynced() || Client->MissedPacketQueue().empty()) {
+                continue;
+            }
+            QData = std::move(Client->MissedPacketQueue().front());
+            Client->MissedPacketQueue().pop();
+        }
+        if (!TCPSend(*Client, QData, true)) {
+            DisconnectClient(*Client, "Failed to TCPSend while clearing the missed packet queue");
+            std::unique_lock lock(Client->MissedPacketQueueMutex());
+            while (!Client->MissedPacketQueue().empty()) {
+                Client->MissedPacketQueue().pop();
+            }
+            break;
         }
     }
 }
@@ -756,6 +1012,7 @@ void TNetwork::Looper(const std::weak_ptr<TClient>& c) {
 void TNetwork::TCPClient(const std::weak_ptr<TClient>& c) {
     if (auto Client = c.lock()) {
         if (Client->IsDisconnected()) {
+            UnregisterClientId(Client->GetID(), Client.get());
             mServer.RemoveClient(c);
             return;
         }
@@ -1022,10 +1279,11 @@ void TNetwork::OnDisconnect(const std::weak_ptr<TClient>& ClientPtr) {
     auto Futures = LuaAPI::MP::Engine->TriggerEvent("onPlayerDisconnect", "", c.GetID());
     LuaAPI::MP::Engine->WaitForAll(Futures);
     DisconnectClient(c, "Already Disconnected (OnDisconnect)");
+    UnregisterClientId(c.GetID(), &c);
     mServer.RemoveClient(ClientPtr);
 }
 
-int TNetwork::OpenID() {
+int TNetwork::OpenID(const std::shared_ptr<TClient>& Client) {
     std::unique_lock OpenIDLock(mOpenIDMutex);
     int ID = 0;
     bool found;
@@ -1042,6 +1300,10 @@ int TNetwork::OpenID() {
             return true;
         });
     } while (!found);
+    if (Client) {
+        Client->SetID(ID);
+        RegisterClientId(ID, Client);
+    }
     return ID;
 }
 
@@ -1051,7 +1313,7 @@ void TNetwork::OnConnect(const std::weak_ptr<TClient>& c) {
         return;
     }
     beammp_info("Client connected");
-    LockedClient->SetID(OpenID());
+    (void)OpenID(LockedClient);
     beammp_info("Assigned ID " + std::to_string(LockedClient->GetID()) + " to " + LockedClient->GetName());
     LuaAPI::MP::Engine->ReportErrors(LuaAPI::MP::Engine->TriggerEvent("onPlayerConnecting", "", LockedClient->GetID()));
     SyncResources(*LockedClient);
@@ -1374,7 +1636,7 @@ void TNetwork::SendToAll(TClient* c, const std::vector<uint8_t>& Data, bool Self
     return;
 }
 
-bool TNetwork::UDPSend(TClient& Client, std::vector<uint8_t> Data) {
+bool TNetwork::UDPSend(TClient& Client, const std::vector<uint8_t>& Data) {
     if (!Client.IsUDPConnected() || Client.IsDisconnected()) {
         // this can happen if we try to send a packet to a client that is either
         // 1. not yet fully connected, or
@@ -1383,12 +1645,36 @@ bool TNetwork::UDPSend(TClient& Client, std::vector<uint8_t> Data) {
         return true;
     }
     const auto Addr = Client.GetUDPAddr();
+    std::vector<uint8_t> CompressedStorage;
+    const std::vector<uint8_t>* Payload = &Data;
     if (Data.size() > 400) {
-        CompressProperly(Data);
+        CompressedStorage = Data;
+        CompressProperly(CompressedStorage);
+        Payload = &CompressedStorage;
     }
     boost::system::error_code ec;
-    mUDPSock.send_to(boost::asio::buffer(Data), Addr, 0, ec);
+    {
+        std::lock_guard<std::mutex> SendLock(mUDPSendMutex);
+        mUDPSock.send_to(boost::asio::buffer(*Payload), Addr, 0, ec);
+    }
     if (ec) {
+        if (IsTransientUdpSendError(ec)) {
+            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                                      .count();
+            int64_t lastMs = mLastUdpWarnMs.load(std::memory_order_relaxed);
+            if (nowMs - lastMs >= 5000 && mLastUdpWarnMs.compare_exchange_strong(lastMs, nowMs, std::memory_order_relaxed)) {
+                const uint64_t suppressed = mSuppressedUdpWarns.exchange(0, std::memory_order_relaxed);
+                if (suppressed > 0) {
+                    beammp_warnf("Transient UDP sendto() error for client {}: {} ({} similar errors suppressed)", Client.GetID(), ec.message(), suppressed);
+                } else {
+                    beammp_warnf("Transient UDP sendto() error for client {}: {}", Client.GetID(), ec.message());
+                }
+            } else {
+                mSuppressedUdpWarns.fetch_add(1, std::memory_order_relaxed);
+            }
+            return false;
+        }
         beammp_debugf("UDP sendto() failed: {}", ec.message());
         if (!Client.IsDisconnected())
             DisconnectClient(Client, "UDP send failed");
@@ -1407,4 +1693,51 @@ std::vector<uint8_t> TNetwork::UDPRcvFromClient(boost::asio::ip::udp::endpoint& 
     }
     beammp_assert(Rcv <= Ret.size());
     return std::vector<uint8_t>(Ret.begin(), Ret.begin() + Rcv);
+}
+
+TEST_CASE("SHA-256 challenge-response helper") {
+    constexpr std::string_view kNonce = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    constexpr std::string_view kExpected = "d7503a5eb6aecdaa0ff245b2d13ce5693c0e9a3e64d46f5fd6b10bee681d01c1";
+    const std::string got = ComputeChallengeResponseHex(kNonce, "secret");
+    CHECK_EQ(got, kExpected);
+    CHECK(IsLowerHex64(got));
+    CHECK(VerifyChallengeResponse(kNonce, "secret", got));
+    CHECK_FALSE(VerifyChallengeResponse(kNonce, "wrong", got));
+    CHECK_FALSE(VerifyChallengeResponse(kNonce, "secret", "D7503A5EB6AECDAA0FF245B2D13CE5693C0E9A3E64D46F5FD6B10BEE681D01C1"));
+    CHECK_FALSE(VerifyChallengeResponse(kNonce, "secret", ""));
+    CHECK_FALSE(VerifyChallengeResponse("short", "secret", got));
+}
+
+TEST_CASE("AuthRateLimiter enforces threshold, cooldown, reset, and bound") {
+    AuthRateLimiter limiter(5, std::chrono::seconds(60), std::chrono::seconds(60), 4);
+    const auto t0 = AuthRateLimiter::Clock::now();
+
+    CHECK_FALSE(limiter.CheckBlocked("1.2.3.4", t0).has_value());
+    for (int i = 0; i < 4; ++i) {
+        CHECK_FALSE(limiter.RecordFailure("1.2.3.4", t0 + std::chrono::seconds(i)).has_value());
+    }
+    // 5th failure triggers 60s cooldown
+    const auto blocked = limiter.RecordFailure("1.2.3.4", t0 + std::chrono::seconds(10));
+    REQUIRE(blocked.has_value());
+    CHECK_EQ(blocked->count(), 60);
+
+    // Still blocked 30s later; unrelated IP is unaffected
+    const auto rem = limiter.CheckBlocked("1.2.3.4", t0 + std::chrono::seconds(40));
+    REQUIRE(rem.has_value());
+    CHECK_EQ(rem->count(), 40);
+    CHECK_FALSE(limiter.CheckBlocked("5.6.7.8", t0 + std::chrono::seconds(40)).has_value());
+
+    // After cooldown expires, IP is unblocked
+    CHECK_FALSE(limiter.CheckBlocked("1.2.3.4", t0 + std::chrono::seconds(70)).has_value());
+
+    // Reset clears failures
+    (void)limiter.RecordFailure("9.9.9.9", t0);
+    limiter.Reset("9.9.9.9");
+    CHECK_FALSE(limiter.CheckBlocked("9.9.9.9", t0).has_value());
+
+    // Bounded map never exceeds maxEntries (4)
+    for (int i = 0; i < 20; ++i) {
+        (void)limiter.RecordFailure("10.0.0." + std::to_string(i), t0 + std::chrono::seconds(i));
+    }
+    CHECK_LE(limiter.EntryCount(), size_t(4));
 }
