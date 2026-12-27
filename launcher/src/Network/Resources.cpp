@@ -130,9 +130,9 @@ std::string Auth(SOCKET Sock) {
 
 void UpdateUl(bool D, const std::string& msg) {
     if (D)
-        UlStatus = "UlDownloading Resource " + msg;
+        SetUlStatus("UlDownloading Resource " + msg);
     else
-        UlStatus = "UlLoading Resource " + msg;
+        SetUlStatus("UlLoading Resource " + msg);
 }
 
 float DownloadSpeed = 0;
@@ -616,7 +616,7 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
         TCPSend("Done", Sock);
         info("Done!");
     } else {
-        UlStatus = "Ulstart";
+        SetUlStatus("Ulstart");
         info("Connection Terminated!");
     }
 }
@@ -787,7 +787,7 @@ void SyncResources(SOCKET Sock) {
         TCPSend("Done", Sock);
         info("Done!");
     } else {
-        UlStatus = "Ulstart";
+        SetUlStatus("Ulstart");
         info("Connection Terminated!");
     }
 }

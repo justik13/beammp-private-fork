@@ -48,7 +48,7 @@ bool CheckBytes(int32_t Bytes, int32_t Expected) {
     return true;
 }
 void UUl(const std::string& R) {
-    UlStatus = "UlDisconnected: " + R;
+    SetUlStatus("UlDisconnected: " + R);
 }
 
 std::mutex TCPSendMutex;
@@ -175,7 +175,7 @@ void TCPClientMain(const std::string& IP, int Port) {
     inet_pton(AF_INET, IP.c_str(), &ServerAddr.sin_addr);
     RetCode = connect(TCPSock, (SOCKADDR*)&ServerAddr, sizeof(ServerAddr));
     if (RetCode != 0) {
-        UlStatus = "UlConnection Failed!";
+        SetUlStatus("UlConnection Failed!");
         error("Client: connect failed! Error code: " + std::to_string(WSAGetLastError()));
         KillSocket(TCPSock);
         WSACleanup();

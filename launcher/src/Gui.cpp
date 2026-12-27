@@ -289,7 +289,7 @@ int RunLauncherGui() {
     int posX = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
     int posY = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
 
-    std::wstring title = L"BeamMP Launcher v" + Utils::ToWString(GetVer() + GetPatch());
+    std::wstring title = L"BeamMP Launcher v0.2.1";
     HWND hwnd = ::CreateWindowW(
         wc.lpszClassName, title.c_str(),
         WS_OVERLAPPEDWINDOW,
@@ -393,6 +393,9 @@ int RunLauncherGui() {
         const float statusBarH = ImGui::GetFrameHeightWithSpacing() + 6.0f * dpiScale;
         const float bodyH = std::max(80.0f, ImGui::GetContentRegionAvail().y - statusBarH);
 
+        bool statusIsErr = false;
+        std::string statusText = GetUiStatus(statusIsErr);
+
         ImGui::BeginChild("##TabArea", ImVec2(0, bodyH), false);
 
         if (ImGui::BeginTabBar("##MainTabs")) {
@@ -482,11 +485,21 @@ int RunLauncherGui() {
                     }
                 }
 
-                if (!connectErr.empty()) {
+                const std::string activeErr = !connectErr.empty()
+                    ? connectErr
+                    : (statusIsErr ? statusText : std::string());
+                if (!activeErr.empty()) {
                     ImGui::Spacing();
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.36f, 0.36f, 1.0f));
-                    ImGui::TextWrapped("%s", connectErr.c_str());
-                    ImGui::PopStyleColor();
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.28f, 0.11f, 0.11f, 0.90f));
+                    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.30f, 0.30f, 0.90f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.55f, 0.55f, 1.0f));
+                    const float errPadY = ImGui::GetStyle().WindowPadding.y * 2.0f;
+                    const float errWrapW = std::max(80.0f, ImGui::GetContentRegionAvail().x - ImGui::GetStyle().WindowPadding.x * 2.0f);
+                    const float errH = ImGui::CalcTextSize(activeErr.c_str(), nullptr, false, errWrapW).y + errPadY;
+                    ImGui::BeginChild("##ConnectErrorBox", ImVec2(0, std::min(errH, 92.0f * dpiScale)), true);
+                    ImGui::TextWrapped("%s", activeErr.c_str());
+                    ImGui::EndChild();
+                    ImGui::PopStyleColor(3);
                 }
 
                 ImGui::Spacing();
@@ -637,8 +650,6 @@ int RunLauncherGui() {
 
         // ==================== BOTTOM 1-LINE STATUS BAR ====================
         ImGui::Separator();
-        bool statusIsErr = false;
-        std::string statusText = GetUiStatus(statusIsErr);
         ImVec4 dotCol = statusIsErr
             ? ImVec4(0.95f, 0.36f, 0.36f, 1.0f)
             : (statusText == "В игре"
@@ -654,7 +665,9 @@ int RunLauncherGui() {
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + dotR * 2.0f + 10.0f);
         const float nickW = ImGui::CalcTextSize(ConfiguredNickname.c_str()).x;
         const float maxStatusW = std::max(60.0f, ImGui::GetContentRegionAvail().x - nickW - 14.0f);
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + maxStatusW);
+        const ImVec2 clipMin = ImGui::GetCursorScreenPos();
+        const ImVec2 clipMax(clipMin.x + maxStatusW, clipMin.y + ImGui::GetTextLineHeight() + 2.0f);
+        ImGui::PushClipRect(clipMin, clipMax, true);
         if (statusIsErr) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.36f, 0.36f, 1.0f));
         }
@@ -662,7 +675,10 @@ int RunLauncherGui() {
         if (statusIsErr) {
             ImGui::PopStyleColor();
         }
-        ImGui::PopTextWrapPos();
+        ImGui::PopClipRect();
+        if (ImGui::IsItemHovered() && !statusText.empty()) {
+            ImGui::SetTooltip("%s", statusText.c_str());
+        }
 
         ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - nickW);
         ImGui::TextDisabled("%s", ConfiguredNickname.c_str());

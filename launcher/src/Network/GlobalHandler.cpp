@@ -104,7 +104,7 @@ void NetReset() {
     TCPTerminate = false;
     GConnected = false;
     Terminate = false;
-    UlStatus = "Ulstart";
+    SetUlStatus("Ulstart");
     MStatus = " ";
     if (UDPSock != (SOCKET)(-1)) {
         debug("Terminating UDP Socket: " + std::to_string(TCPSock));
@@ -197,7 +197,7 @@ void ParserAsync(std::string_view Data) {
         return;
     case 'M':
         MStatus = Data;
-        UlStatus = "Uldone";
+        SetUlStatus("Uldone");
         return;
     case 'U':
         magic = Data.substr(1);

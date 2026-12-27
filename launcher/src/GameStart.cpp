@@ -177,9 +177,8 @@ void StartGame(std::wstring Dir) {
         CloseHandle(pi.hThread);
         GameRunning = false;
         GamePID = 0;
-        UlStatus = "Ulstart";
+        OnGameProcessExited();
         info("Game Closed!");
-        SetUiStatus("Игра закрыта");
     } else {
         GameRunning = false;
         std::string err = "";

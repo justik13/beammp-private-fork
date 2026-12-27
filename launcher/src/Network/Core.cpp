@@ -38,19 +38,31 @@
 
 extern int TraceBack;
 std::set<std::string>* ConfList = nullptr;
-bool TCPTerminate = false;
-bool Terminate = false;
+bool TCPTerminate = true;
+bool Terminate = true;
 bool LoginAuth = false;
 std::string Username = "";
 std::string UserRole = "";
 int UserID = -1;
-std::string UlStatus;
 std::string MStatus;
 bool ModLoaded;
 int ping = -1;
 SOCKET CoreSocket = -1;
 signed char confirmed = -1;
 std::atomic<bool> CoreGameConnected { false };
+
+static std::mutex gUlStatusMutex;
+static std::string gUlStatus = "Ulstart";
+
+void SetUlStatus(const std::string& val) {
+    std::lock_guard lock(gUlStatusMutex);
+    gUlStatus = val;
+}
+
+std::string GetUlStatus() {
+    std::lock_guard lock(gUlStatusMutex);
+    return gUlStatus;
+}
 
 static std::mutex gUiStatusMutex;
 static std::string gUiStatus = "Готов";
@@ -71,20 +83,40 @@ void SetUiStatus(const std::string& msg, bool isError) {
     gUiStatusErr = isError;
 }
 
+void OnGameProcessExited() {
+    if (!CoreGameConnected.load()) {
+        {
+            std::lock_guard lock(gAutoJoinMutex);
+            gAutoJoin.pending = false;
+        }
+        SetUlStatus("Ulstart");
+        SetUiStatus("Игра закрыта");
+    }
+}
+
 std::string GetUiStatus(bool& isErrorOut) {
-    if (UlStatus.rfind("UlDisconnected: ", 0) == 0) {
+    const std::string ul = GetUlStatus();
+    if (ul.rfind("UlDisconnected: ", 0) == 0) {
         isErrorOut = true;
-        return UlStatus.substr(16);
+        return ul.substr(16);
     }
-    if (UlStatus.rfind("UlDownloading Resource ", 0) == 0) {
+    if (ul.rfind("UlConnection Failed", 0) == 0) {
+        isErrorOut = true;
+        return "Не удалось подключиться: " + ul.substr(2);
+    }
+    if (ul.rfind("UlDownloading Resource ", 0) == 0) {
         isErrorOut = false;
-        return "Загрузка: " + UlStatus.substr(23);
+        return "Загрузка: " + ul.substr(23);
     }
-    if (UlStatus.rfind("UlLoading Resource ", 0) == 0) {
+    if (ul.rfind("UlLoading Resource ", 0) == 0) {
         isErrorOut = false;
-        return "Проверка мода: " + UlStatus.substr(19);
+        return "Проверка мода: " + ul.substr(19);
     }
-    if (UlStatus == "Uldone") {
+    if (ul == "UlLoading...") {
+        isErrorOut = false;
+        return "Подключение к серверу...";
+    }
+    if (ul == "Uldone") {
         isErrorOut = false;
         return "В игре";
     }
@@ -122,7 +154,7 @@ bool IsAutoJoinPending() {
 
 void RequestAutoJoin(const std::string& ip, int port, const std::string& password) {
     ServerPassword = password;
-    UlStatus = "Ulstart";
+    SetUlStatus("Ulstart");
     {
         std::lock_guard lock(gAutoJoinMutex);
         gAutoJoin.ip = ip;
@@ -189,15 +221,15 @@ void StartSync(const std::string& Data) {
     std::string IP = GetAddr(Data.substr(1, Data.find(':') - 1));
     if (IP.find('.') == -1) {
         if (IP == "DNS")
-            UlStatus = "UlConnection Failed! (DNS Lookup Failed)";
+            SetUlStatus("UlConnection Failed! (DNS Lookup Failed)");
         else
-            UlStatus = "UlConnection Failed! (WSA failed to start)";
+            SetUlStatus("UlConnection Failed! (WSA failed to start)");
         Terminate = true;
         CoreSend("L");
         return;
     }
     CheckLocalKey();
-    UlStatus = "UlLoading...";
+    SetUlStatus("UlLoading...");
     TCPTerminate = false;
     Terminate = false;
     ConfList->clear();
@@ -381,7 +413,7 @@ void Parse(std::string Data, SOCKET CSocket) {
         break;
     case 'U':
         if (SubCode == 'l')
-            Data = UlStatus;
+            Data = GetUlStatus();
         if (SubCode == 'p') {
             if (ping > 800) {
                 Data = "Up-2";
@@ -520,7 +552,7 @@ void GameHandler(SOCKET Client) {
 }
 void localRes() {
     MStatus = " ";
-    UlStatus = "Ulstart";
+    SetUlStatus("Ulstart");
     if (ConfList != nullptr) {
         ConfList->clear();
         delete ConfList;

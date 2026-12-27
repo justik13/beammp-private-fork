@@ -214,6 +214,7 @@ static void CheckPrivateUpdates() {
         return;
     }
     info("AutoUpdate: new release found: " + LatestTag + " (local: " + (LocalTag.empty() ? "none" : LocalTag) + ")");
+    SetUiStatus("Скачивание обновления " + LatestTag + "...");
     if (!Release.contains("assets") || !Release["assets"].is_array()) {
         warn("AutoUpdate: release has no assets.");
         return;
@@ -364,7 +365,9 @@ void InitLauncher() {
     debug("Launcher Version : " + GetVer() + GetPatch());
     LinuxPatch();
     CheckLocalKey();
-    CheckPrivateUpdates();
+    std::thread([]() {
+        CheckPrivateUpdates();
+    }).detach();
 }
 #elif defined(__linux__)
 
