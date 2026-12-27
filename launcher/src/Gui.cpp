@@ -43,7 +43,7 @@
 #include "ReleaseTag.h"
 #endif
 #ifndef LAUNCHER_RELEASE_TAG
-#define LAUNCHER_RELEASE_TAG "v1.1.3"
+#define LAUNCHER_RELEASE_TAG "v1.1.4"
 #endif
 
 namespace fs = std::filesystem;
@@ -402,10 +402,16 @@ int RunLauncherGui() {
         "C:\\Windows\\Fonts\\segoeui.ttf",
         "C:\\Windows\\Fonts\\arial.ttf"
     };
+    static const ImWchar kGlyphRanges[] = {
+        0x0020, 0x00FF, // Basic Latin + Latin Supplement (incl. « »)
+        0x0400, 0x052F, // Cyrillic + Cyrillic Supplement
+        0x2010, 0x2027, // Punctuation (incl. – — … •)
+        0,
+    };
     bool fontLoaded = false;
     for (const char* path : fontCandidates) {
         if (fs::exists(path)) {
-            if (io.Fonts->AddFontFromFileTTF(path, 17.0f * dpiScale, nullptr, io.Fonts->GetGlyphRangesCyrillic())) {
+            if (io.Fonts->AddFontFromFileTTF(path, 17.0f * dpiScale, nullptr, kGlyphRanges)) {
                 fontLoaded = true;
                 break;
             }

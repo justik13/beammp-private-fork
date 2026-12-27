@@ -76,6 +76,9 @@ bool CheckBytes(int32_t Bytes, int32_t Expected) {
 }
 void UUl(const std::string& R) {
     SetUlStatus("UlDisconnected: " + R);
+    if (!R.empty()) {
+        SetUiStatus(R, true);
+    }
 }
 
 std::mutex TCPSendMutex;
