@@ -375,6 +375,10 @@ void TNetwork::ShutdownTCP() {
         std::lock_guard<std::mutex> AcceptorLock(mTCPAcceptorMutex);
         boost::system::error_code ec;
         if (mTCPAcceptor.is_open()) {
+#if defined(BEAMMP_LINUX) || defined(BEAMMP_APPLE)
+            // Wake blocking accept() on POSIX kernels where close() alone may not interrupt it.
+            ::shutdown(mTCPAcceptor.native_handle(), SHUT_RDWR);
+#endif
             mTCPAcceptor.cancel(ec);
             mTCPAcceptor.close(ec);
         }
@@ -585,6 +589,17 @@ void TNetwork::TCPServerMain() {
                 ec.message());
         }
         mTCPAcceptor.bind(ListenEp, ec);
+#if defined(BEAMMP_LINUX) || defined(BEAMMP_APPLE)
+        if (!ec) {
+            // Ensure blocking accept() wakes promptly on shutdown so mTCPThread.join() cannot hang.
+            timeval rcvTimeout {};
+            rcvTimeout.tv_sec = 0;
+            rcvTimeout.tv_usec = 250000;
+            if (::setsockopt(mTCPAcceptor.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, sizeof(rcvTimeout)) != 0) {
+                beammp_warnf("Failed to set SO_RCVTIMEO on TCP acceptor: {}", std::strerror(errno));
+            }
+        }
+#endif
         if (!ec) {
             mTCPAcceptor.listen(socket_base::max_listen_connections, ec);
         }
@@ -611,6 +626,9 @@ void TNetwork::TCPServerMain() {
             if (ec) {
                 if (Application::IsShuttingDown()) {
                     break;
+                }
+                if (ec == boost::asio::error::would_block || ec == boost::asio::error::try_again) {
+                    continue;
                 }
                 beammp_errorf("Failed to accept() new client: {}", ec.message());
                 continue;
