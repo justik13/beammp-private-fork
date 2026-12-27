@@ -18,6 +18,10 @@
 
 #include "SignalHandling.h"
 #include "Common.h"
+#include <atomic>
+
+static std::atomic<bool> gRequestedShutdown { false };
+static std::atomic<bool> gShutdownDispatched { false };
 
 #if defined(BEAMMP_LINUX) || defined(BEAMMP_APPLE)
 #include <csignal>
@@ -37,26 +41,29 @@ static void UnixSignalHandler(int sig) {
 
 #ifdef BEAMMP_WINDOWS
 #include <windows.h>
+static std::atomic<int> gWinCtrlSignals { 0 };
 // return TRUE if handled, FALSE if not
 BOOL WINAPI Win32CtrlC_Handler(DWORD CtrlType) {
     switch (CtrlType) {
     case CTRL_C_EVENT:
-        beammp_info("gracefully shutting down via CTRL+C");
-        Application::GracefullyShutdown();
-        return TRUE;
     case CTRL_BREAK_EVENT:
-        beammp_info("gracefully shutting down via CTRL+BREAK");
-        Application::GracefullyShutdown();
+    case CTRL_CLOSE_EVENT: {
+        const int count = gWinCtrlSignals.fetch_add(1, std::memory_order_acq_rel) + 1;
+        RequestGracefulShutdown();
+        if (count >= 2) {
+            ExitProcess(1);
+        }
         return TRUE;
-    case CTRL_CLOSE_EVENT:
-        beammp_info("gracefully shutting down via close");
-        Application::GracefullyShutdown();
-        return TRUE;
+    }
     }
     // we dont care for any others like CTRL_LOGOFF_EVENT and CTRL_SHUTDOWN_EVENT
     return FALSE;
 }
 #endif // WINDOWS
+
+void RequestGracefulShutdown() {
+    gRequestedShutdown.store(true, std::memory_order_release);
+}
 
 void SetupSignalHandlers() {
     // signal handlers for unix
@@ -74,13 +81,14 @@ void SetupSignalHandlers() {
 }
 
 void ProcessPendingSignals() {
+    bool shouldShutdown = gRequestedShutdown.load(std::memory_order_acquire);
 #if defined(BEAMMP_LINUX) || defined(BEAMMP_APPLE)
-    static sig_atomic_t sHandledCount = 0;
-    const sig_atomic_t pending = gPendingShutdownSignals;
-    if (pending > sHandledCount) {
-        sHandledCount = pending;
-        beammp_info("gracefully shutting down via signal");
-        Application::GracefullyShutdown();
+    if (gPendingShutdownSignals > 0) {
+        shouldShutdown = true;
     }
 #endif
+    if (shouldShutdown && !gShutdownDispatched.exchange(true, std::memory_order_acq_rel)) {
+        beammp_info("gracefully shutting down");
+        Application::GracefullyShutdown();
+    }
 }

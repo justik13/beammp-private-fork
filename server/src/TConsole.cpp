@@ -24,6 +24,7 @@
 #include "CustomAssert.h"
 #include "Http.h"
 #include "LuaAPI.h"
+#include "SignalHandling.h"
 #include "TLuaEngine.h"
 
 #include <cctype>
@@ -809,7 +810,7 @@ void TConsole::InitializeCommandline() {
                     beammp_error("Attempted to run a command before Lua engine started. Please wait and try again.");
                 } else if (cmd == "exit") {
                     beammp_info("gracefully shutting down");
-                    Application::GracefullyShutdown();
+                    RequestGracefulShutdown();
                 } else if (cmd == "say") {
                     RunAsCommand(TrimmedCmd, true);
                     Command_Say(TrimmedCmd);

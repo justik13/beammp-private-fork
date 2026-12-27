@@ -19,4 +19,5 @@
 #pragma once
 
 void SetupSignalHandlers();
+void RequestGracefulShutdown();
 void ProcessPendingSignals();
