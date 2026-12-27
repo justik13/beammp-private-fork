@@ -151,6 +151,37 @@ static std::string WideToUtf8(const std::wstring& w) {
     return out;
 }
 
+static bool CopyUtf8ToClipboard(HWND owner, const std::string& utf8) {
+    if (utf8.empty()) return false;
+    int wideLen = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+    if (wideLen <= 0) return false;
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, static_cast<size_t>(wideLen) * sizeof(wchar_t));
+    if (!hMem) return false;
+    auto* pBuf = static_cast<wchar_t*>(GlobalLock(hMem));
+    if (!pBuf) {
+        GlobalFree(hMem);
+        return false;
+    }
+    int converted = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, pBuf, wideLen);
+    GlobalUnlock(hMem);
+    if (converted <= 0) {
+        GlobalFree(hMem);
+        return false;
+    }
+    if (!OpenClipboard(owner)) {
+        GlobalFree(hMem);
+        return false;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+        CloseClipboard();
+        GlobalFree(hMem);
+        return false;
+    }
+    CloseClipboard();
+    return true;
+}
+
 static std::string PathToUtf8(const fs::path& p) {
     auto u8 = p.u8string();
     return std::string(u8.begin(), u8.end());
@@ -385,6 +416,8 @@ int RunLauncherGui() {
     char passBuf[128] {};
     bool showPass = false;
     std::string connectErr;
+    std::string lastCopiedErr;
+    double copiedUntilTime = -1.0;
 
     char nickBuf[64] {};
     char resDirBuf[512] {};
@@ -533,11 +566,38 @@ int RunLauncherGui() {
                     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.28f, 0.11f, 0.11f, 0.90f));
                     ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.30f, 0.30f, 0.90f));
                     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.55f, 0.55f, 1.0f));
-                    const float errPadY = ImGui::GetStyle().WindowPadding.y * 2.0f;
-                    const float errWrapW = std::max(80.0f, ImGui::GetContentRegionAvail().x - ImGui::GetStyle().WindowPadding.x * 2.0f);
-                    const float errH = ImGui::CalcTextSize(activeErr.c_str(), nullptr, false, errWrapW).y + errPadY;
-                    ImGui::BeginChild("##ConnectErrorBox", ImVec2(0, std::min(errH, 92.0f * dpiScale)), true);
-                    ImGui::TextWrapped("%s", activeErr.c_str());
+                    const ImGuiStyle& st = ImGui::GetStyle();
+                    const bool showCopied = (ImGui::GetTime() < copiedUntilTime) && (lastCopiedErr == activeErr);
+                    const float copyBtnW = ImGui::CalcTextSize("Скопировано").x + st.FramePadding.x * 2.0f;
+                    const float errPadX = st.WindowPadding.x * 2.0f;
+                    const float errPadY = st.WindowPadding.y * 2.0f;
+                    const float maxErrBoxH = 92.0f * dpiScale;
+                    const float baseInnerW = std::max(120.0f, ImGui::GetContentRegionAvail().x - errPadX);
+                    const float baseWrapW = std::max(60.0f, baseInnerW - copyBtnW - st.ItemSpacing.x);
+                    const float baseTextH = ImGui::CalcTextSize(activeErr.c_str(), nullptr, false, baseWrapW).y;
+                    const float baseErrH = std::max(baseTextH, ImGui::GetFrameHeight()) + errPadY;
+                    const bool needsScroll = (baseErrH > maxErrBoxH);
+                    const float errInnerW = std::max(120.0f, baseInnerW - (needsScroll ? st.ScrollbarSize : 0.0f));
+                    const float errWrapW = std::max(60.0f, errInnerW - copyBtnW - st.ItemSpacing.x);
+                    const float errH = std::max(ImGui::CalcTextSize(activeErr.c_str(), nullptr, false, errWrapW).y, ImGui::GetFrameHeight()) + errPadY;
+                    ImGui::BeginChild("##ConnectErrorBox", ImVec2(0, std::min(errH, maxErrBoxH)), true);
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + errWrapW);
+                    ImGui::TextUnformatted(activeErr.c_str());
+                    ImGui::PopTextWrapPos();
+                    ImGui::SameLine(st.WindowPadding.x + errInnerW - copyBtnW);
+                    ImGui::SetCursorPosY(st.WindowPadding.y);
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.45f, 0.17f, 0.17f, 0.95f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.58f, 0.22f, 0.22f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.36f, 0.13f, 0.13f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.92f, 0.92f, 1.0f));
+                    const char* btnLabel = showCopied ? "Скопировано##CopyErr" : "Копировать##CopyErr";
+                    if (ImGui::Button(btnLabel, ImVec2(copyBtnW, 0))) {
+                        if (CopyUtf8ToClipboard(hwnd, activeErr)) {
+                            lastCopiedErr = activeErr;
+                            copiedUntilTime = ImGui::GetTime() + 2.0;
+                        }
+                    }
+                    ImGui::PopStyleColor(4);
                     ImGui::EndChild();
                     ImGui::PopStyleColor(3);
                 }

@@ -8,9 +8,11 @@
 #include "Logger.h"
 #include <Zlib/Compressor.h>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <iostream>
-#include <vector>
 #include <mutex>
+#include <vector>
 
 #if defined(_WIN32)
 #include <ws2tcpip.h>
@@ -85,7 +87,7 @@ void TCPSend(const std::string& Data, uint64_t Sock) {
     } while (Sent < Size);
 }
 
-int RecvWaitAll(int sockfd, char *buf, int len) {
+int RecvWaitAll(SOCKET sockfd, char *buf, int len) {
     // handle MSG_WAITALL not actually filling the whole buffer
     // happens frequently in wine, and can also happen natively when the OS pauses the execution for various reasons
     int offset = 0;
@@ -119,8 +121,15 @@ std::string TCPRcv(SOCKET Sock) {
     }
     memcpy(&Header, Data.data(), sizeof(Header));
 
-    if (!CheckBytes(Temp)) {
-        UUl("Socket Closed Code 4");
+    constexpr int32_t kMaxTcpPacketSize = 100 * 1024 * 1024; // 100 MB
+    if (Header < 0 || Header > kMaxTcpPacketSize) {
+        error("(TCP) Invalid packet header size: " + std::to_string(Header));
+        KillSocket(TCPSock);
+        Terminate = true;
+        UUl("Invalid packet size");
+        return "";
+    }
+    if (Header == 0) {
         return "";
     }
 
@@ -148,7 +157,7 @@ std::string TCPRcv(SOCKET Sock) {
 #ifdef DEBUG
     // debug("Parsing from server -> " + std::to_string(Ret.size()));
 #endif
-    if (Ret[0] == 'E' || Ret[0] == 'K')
+    if (!Ret.empty() && (Ret[0] == 'E' || Ret[0] == 'K'))
         UUl(Ret.substr(1));
     return Ret;
 }

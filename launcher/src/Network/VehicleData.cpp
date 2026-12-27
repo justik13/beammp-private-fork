@@ -22,25 +22,29 @@
 
 #include "Logger.h"
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <future>
 #include <mutex>
 #include <string>
 
-SOCKET UDPSock = -1;
+std::atomic<uint64_t> UDPSock { static_cast<uint64_t>(-1) };
 sockaddr_in* ToServer = nullptr;
 
 std::mutex UDPSendMutex;
 
 void UDPSend(std::string Data) {
     std::scoped_lock lock(UDPSendMutex);
-    if (ClientID == -1 || UDPSock == -1)
+    int cid = ClientID.load();
+    SOCKET sock = static_cast<SOCKET>(UDPSock.load());
+    if (cid == -1 || sock == static_cast<SOCKET>(-1) || ToServer == nullptr)
         return;
     if (Data.length() > 400) {
         auto res = Comp(std::span<char>(Data.data(), Data.size()));
         Data = "ABG:" + std::string(res.data(), res.size());
     }
-    std::string Packet = char(ClientID + 1) + std::string(":") + Data;
-    int sendOk = sendto(UDPSock, Packet.c_str(), int(Packet.size()), 0, (sockaddr*)ToServer, sizeof(*ToServer));
+    std::string Packet = char(cid + 1) + std::string(":") + Data;
+    int sendOk = sendto(sock, Packet.c_str(), int(Packet.size()), 0, (sockaddr*)ToServer, sizeof(*ToServer));
     if (sendOk == SOCKET_ERROR)
         error("Error Code : " + std::to_string(WSAGetLastError()));
 }
@@ -76,12 +80,14 @@ void UDPRcv() {
 #endif
     ZeroMemory(&FromServer, clientLength);
     static thread_local std::array<char, 10240> Ret {};
-    if (UDPSock == -1) {
+    SOCKET sock = static_cast<SOCKET>(UDPSock.load());
+    if (sock == static_cast<SOCKET>(-1)) {
         debug("UDPSock == -1");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return;
     }
-    int32_t Rcv = recvfrom(UDPSock, Ret.data(), Ret.size() - 1, 0, (sockaddr*)&FromServer, &clientLength);
-    if (Rcv == SOCKET_ERROR)
+    int32_t Rcv = recvfrom(sock, Ret.data(), Ret.size() - 1, 0, (sockaddr*)&FromServer, &clientLength);
+    if (Rcv <= 0)
         return;
     Ret[Rcv] = 0;
     UDPParser(std::string_view(Ret.data(), Rcv));
@@ -96,12 +102,15 @@ void UDPClientMain(const std::string& IP, int Port) {
     }
 #endif
 
-    delete ToServer;
-    ToServer = new sockaddr_in;
-    ToServer->sin_family = AF_INET;
-    ToServer->sin_port = htons(Port);
-    inet_pton(AF_INET, IP.c_str(), &ToServer->sin_addr);
-    UDPSock = socket(AF_INET, SOCK_DGRAM, 0);
+    {
+        std::scoped_lock lock(UDPSendMutex);
+        delete ToServer;
+        ToServer = new sockaddr_in {};
+        ToServer->sin_family = AF_INET;
+        ToServer->sin_port = htons(Port);
+        inet_pton(AF_INET, IP.c_str(), &ToServer->sin_addr);
+        UDPSock.store(static_cast<uint64_t>(socket(AF_INET, SOCK_DGRAM, 0)));
+    }
     std::future<void> magicSend;
 
     if (!magic.empty()) {
@@ -112,7 +121,7 @@ void UDPClientMain(const std::string& IP, int Port) {
             }
         }));
     }
-    GameSend("P" + std::to_string(ClientID));
+    GameSend("P" + std::to_string(ClientID.load()));
     TCPSend("H", TCPSock);
     UDPSend("p");
     debug("Starting UDP receive loop");
@@ -125,6 +134,14 @@ void UDPClientMain(const std::string& IP, int Port) {
         magicSend.get();
     }
 
-    KillSocket(UDPSock);
+    {
+        std::scoped_lock lock(UDPSendMutex);
+        SOCKET sock = static_cast<SOCKET>(UDPSock.exchange(static_cast<uint64_t>(-1)));
+        if (sock != static_cast<SOCKET>(-1)) {
+            KillSocket(sock);
+        }
+        delete ToServer;
+        ToServer = nullptr;
+    }
     WSACleanup();
 }
