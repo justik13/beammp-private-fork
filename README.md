@@ -38,6 +38,8 @@
   - Исправлен краш при завершении `BeamMP-Server` по команде `exit` и сигналам Ctrl+C (`0xC0000005` / `0xC0000008` на Windows из-за гонки отсоединённых TCP/UDP-потоков и самоблокировки `Commandline`): добавлен кроссплатформенный `RequestGracefulShutdown()` / `ProcessPendingSignals()` (вызов остановки из основного цикла), корректное закрытие `mTCPAcceptor` и `mUDPSock` (под `mUDPSendMutex`), `join()` для `mTCPThread`/`mUDPThread` (с защитой от self-join) и ожидание активных `Identify`-потоков.
 - **`v1.1.2` — остановка `BufferedBackend` при открытом piped `stdin`:**
   - Исправлено зависание `BeamMP-Server` при завершении, когда `stdin` остаётся открытым (без EOF): состояние читающего потока вынесено в `shared_ptr`, добавлен lock-free `request_stop()`, неблокирующее ожидание ввода (`poll()` на POSIX, `PeekNamedPipe` на Windows) и безопасное завершение/отсоединение потока в деструкторе (`CancelSynchronousIo` на Windows); убран дубль лога остановки.
+- **`v1.1.3` — автодокачка `BeamMP.zip` (достаточно одного `.exe`):**
+  - Если `BeamMP.zip` отсутствует рядом с `BeamMP-Launcher.exe`, лаунчер автоматически скачивает его с GitHub Releases (сначала по точному тегу `LAUNCHER_RELEASE_TAG`, при неудаче — с `releases/latest`), проверяет размер и сигнатуру `PK`, атомарно записывает через `BeamMP.zip.boot.tmp` (под `gClientZipMutex` → `gUpdateSwapMutex`, чтобы не конфликтовать с обновлением) и при нажатии «Подключиться» дожидается загрузки перед запуском игры. Если `BeamMP.zip` уже лежит рядом — сетевые запросы не делаются.
 
 ## Структура репозитория
 
@@ -96,8 +98,8 @@ python tools/gen_manifest.py "E:\BMP\server\Resources\Client" --out dist/mods.js
 Соберите одну папку для раздачи:
 ```text
 BeamMP-Private/
-├── BeamMP-Launcher.exe   (артефакт build-launcher-windows)
-├── BeamMP.zip            (артефакт pack-client)
+├── BeamMP-Launcher.exe   (артефакт build-launcher-windows; сам докачает BeamMP.zip при первом запуске)
+├── BeamMP.zip            (необязательно класть вручную — скачается автоматически с GitHub)
 ├── Launcher.cfg
 ├── README-FRIENDS.txt    (шаблон templates/README-FRIENDS.txt)
 └── Resources/            (сюда друзья закидывают полученные от вас .zip моды)

@@ -43,7 +43,7 @@
 #include "ReleaseTag.h"
 #endif
 #ifndef LAUNCHER_RELEASE_TAG
-#define LAUNCHER_RELEASE_TAG "v1.1.2"
+#define LAUNCHER_RELEASE_TAG "v1.1.3"
 #endif
 
 namespace fs = std::filesystem;

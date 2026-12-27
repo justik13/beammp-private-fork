@@ -1,4 +1,4 @@
-# BeamMP Private Fork — Wire Protocol (`fork-1`, v1.1.2)
+# BeamMP Private Fork — Wire Protocol (`fork-1`, v1.1.3)
 
 Concise specification of the custom protocol extensions and wire formats implemented in this repository. All offsets, sizes, and field names match the actual source code.
 
@@ -33,7 +33,7 @@ BeamNG.drive Lua (Windows)
 
 ## 2. `fork-1` Auth Handshake, Version Check & Rate Limit
 
-Server CMake embeds `SERVER_RELEASE_TAG` (default `"v1.1.2"`) and `FORK_PROTOCOL_VERSION` (`"fork-1"`) via `server/cmake/ReleaseTag.h.in` -> `generated/ReleaseTag.h`. `--version` prints:
+Server CMake embeds `SERVER_RELEASE_TAG` (default `"v1.1.3"`) and `FORK_PROTOCOL_VERSION` (`"fork-1"`) via `server/cmake/ReleaseTag.h.in` -> `generated/ReleaseTag.h`. `--version` prints:
 
 ```text
 BeamMP-Server v3.9.4 (<SERVER_RELEASE_TAG>, proto fork-1)
@@ -195,3 +195,4 @@ Server validation (`IsValidExternalManifestEntry` in `server/src/TResourceManage
 - Before sending, the server verifies `fs::is_regular_file` and that `fs::weakly_canonical(fullPath)` stays strictly inside `fs::weakly_canonical(clientDir)` (blocking symlinks and path traversal). Windows `SendFileToClient` uses a `1 MiB` chunk split; Linux disconnects cleanly if `open()` fails after sending `"AG"`.
 - When sending the mod list to clients, the server emits `{ file_name, file_size, hash_algorithm: "sha256", hash, protected: true }`. On the launcher (`launcher/src/Network/Resources.cpp`), `ParseModInfosFromPacket` validates JSON types, `0 < file_size <= 2 GiB`, 64-char hex `hash`, case-insensitive `.zip`, and plain filenames. Protected mods are verified locally in `CachingDirectory` (`./Resources` by default) by SHA-256; if missing or mismatched, the launcher reports the exact filename, folder path, and expected `sha256` prefix (`8` hex chars). Auto-downloaded mods write to `.tmp` and rename atomically on completion.
 - **Launcher updater transport & rollback:** `HTTP::Get` enforces HTTPS-only URLs and redirects (`CURLOPT_MAXREDIRS = 5`), caps responses at `64 MiB`, and wraps `thread_local CURL*` in RAII. Update asset URLs must start with `https://github.com/`, `https://objects.githubusercontent.com/`, or `https://release-assets.githubusercontent.com/`. During swap, `BeamMP.zip` is backed up to `BeamMP.zip.bak` and restored if replacing `BeamMP-Launcher.exe` fails, temporary exe files are deleted on failure, and `gUpdateSwapMutex` blocks `ExitProcess(0)` until any active swap finishes.
+- **Single-exe client mod bootstrap (`v1.1.3`):** If `BeamMP.zip` is missing next to `BeamMP-Launcher.exe`, `EnsureClientModZip()` downloads it from `https://github.com/<UpdateRepo>/releases/download/<LAUNCHER_RELEASE_TAG>/BeamMP.zip` (falling back once to `releases/latest/download/BeamMP.zip`), validates the `PK` header and size (`> 100` B), writes atomically via `BeamMP.zip.boot.tmp` under `gClientZipMutex -> gUpdateSwapMutex` (skipping if already present), and runs on startup (quietly on error) and before `PreGame()` (failing launch with a UI error if neither local nor game `mods/multiplayer/BeamMP.zip` exists).

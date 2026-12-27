@@ -18,7 +18,7 @@
 #include "ReleaseTag.h"
 #endif
 #ifndef LAUNCHER_RELEASE_TAG
-#define LAUNCHER_RELEASE_TAG "v1.1.2"
+#define LAUNCHER_RELEASE_TAG "v1.1.3"
 #endif
 #if defined(_WIN32)
 #include "Utils.h"
@@ -43,6 +43,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 
 extern int TraceBack;
@@ -220,12 +221,35 @@ void URelaunch() {
 static void CleanupStaleBackup() {
 #if defined(_WIN32)
     fs::path curExe = GetCurExePath();
-    fs::path backExe = GetLauncherDir(curExe) / "BeamMP-Launcher.back";
+    fs::path baseDir = GetLauncherDir(curExe);
     std::error_code ec;
-    fs::remove(backExe, ec);
-    fs::path zipBak = GetLauncherDir(curExe) / "BeamMP.zip.bak";
-    fs::remove(zipBak, ec);
+    fs::remove(baseDir / "BeamMP-Launcher.back", ec);
+    fs::remove(baseDir / "BeamMP.zip.bak", ec);
+    fs::remove(baseDir / "BeamMP.zip.boot.tmp", ec);
 #endif
+}
+
+static bool IsValidGithubRepoSlug(const std::string& repo) {
+    if (repo.empty() || repo.find("..") != std::string::npos) {
+        return false;
+    }
+    const size_t slashPos = repo.find('/');
+    if (slashPos == std::string::npos || slashPos == 0 || slashPos == repo.size() - 1) {
+        return false;
+    }
+    if (repo.find('/', slashPos + 1) != std::string::npos) {
+        return false;
+    }
+    for (unsigned char ch : repo) {
+        const bool ok = (ch >= 'a' && ch <= 'z')
+            || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '.' || ch == '_' || ch == '-' || ch == '/';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool TryParseReleaseTag(const std::string& tag, std::array<uint32_t, 3>& out) {
@@ -294,8 +318,139 @@ static bool IsUpdateDeferred() {
 }
 
 static std::mutex gUpdateSwapMutex;
+static std::mutex gClientZipMutex;
 void WaitForUpdateSwapBeforeExit() {
     std::lock_guard lock(gUpdateSwapMutex);
+}
+
+static bool IsUsableClientZip(const fs::path& zipPath) {
+    std::error_code ec;
+    if (!fs::exists(zipPath, ec) || ec || !fs::is_regular_file(zipPath, ec) || ec) {
+        return false;
+    }
+    const uintmax_t size = fs::file_size(zipPath, ec);
+    return !ec && size > 100;
+}
+
+static bool EnsureClientModZip(bool notifyUiOnError) {
+    // Lock order: gClientZipMutex -> gUpdateSwapMutex. RunPrivateUpdateDownload never locks gClientZipMutex.
+    std::lock_guard zipLock(gClientZipMutex);
+
+    fs::path baseDir = GetBP();
+    if (baseDir.empty()) {
+        baseDir = GetLauncherDir(GetCurExePath());
+    }
+    fs::path dstZip = baseDir / "BeamMP.zip";
+#if defined(__linux__)
+    fs::path dstZipLower = baseDir / "beammp.zip";
+    if (IsUsableClientZip(dstZip) || IsUsableClientZip(dstZipLower)) {
+        return true;
+    }
+#else
+    if (IsUsableClientZip(dstZip)) {
+        return true;
+    }
+#endif
+    if (options.no_download) {
+        return false;
+    }
+
+    const std::string repo = GetUpdateRepo();
+    if (!IsValidGithubRepoSlug(repo)) {
+        warn("ClientMod: invalid or empty UpdateRepo '" + repo + "', cannot auto-download BeamMP.zip.");
+        if (notifyUiOnError) {
+            SetUiStatus("Не удалось скачать BeamMP.zip: некорректный UpdateRepo в настройках.", true);
+        }
+        return false;
+    }
+
+    const std::string bootStatus = "Скачивание клиентского мода BeamMP.zip...";
+    bool prevStatusIsErr = false;
+    const std::string prevStatus = GetUiStatus(prevStatusIsErr);
+    SetUiStatus(bootStatus);
+    auto restoreStatus = [&]() {
+        bool curIsErr = false;
+        if (GetUiStatus(curIsErr) == bootStatus) {
+            if (!prevStatus.empty() && prevStatus != bootStatus && prevStatus.rfind("Скачивание клиентского мода", 0) != 0) {
+                SetUiStatus(prevStatus, prevStatusIsErr);
+            } else {
+                SetUiStatus("Готов");
+            }
+        }
+    };
+
+    const std::string primaryUrl = "https://github.com/" + repo + "/releases/download/" + LAUNCHER_RELEASE_TAG + "/BeamMP.zip";
+    std::string zipBytes = HTTP::Get(primaryUrl, 120);
+    bool validZip = (zipBytes.size() > 100 && zipBytes[0] == 'P' && zipBytes[1] == 'K');
+    if (!validZip) {
+        const std::string fallbackUrl = "https://github.com/" + repo + "/releases/latest/download/BeamMP.zip";
+        warn("ClientMod: primary download failed (" + primaryUrl + "), retrying latest release...");
+        zipBytes = HTTP::Get(fallbackUrl, 120);
+        validZip = (zipBytes.size() > 100 && zipBytes[0] == 'P' && zipBytes[1] == 'K');
+    }
+
+    if (!validZip) {
+        warn("ClientMod: failed to download valid BeamMP.zip from GitHub (" + repo + ").");
+        if (notifyUiOnError) {
+            SetUiStatus("Не удалось скачать BeamMP.zip с GitHub. Проверьте интернет или положите BeamMP.zip рядом с лаунчером.", true);
+        } else {
+            restoreStatus();
+        }
+        return false;
+    }
+
+    std::lock_guard swapLock(gUpdateSwapMutex);
+#if defined(__linux__)
+    if (IsUsableClientZip(dstZip) || IsUsableClientZip(dstZipLower)) {
+        restoreStatus();
+        return true;
+    }
+#else
+    if (IsUsableClientZip(dstZip)) {
+        restoreStatus();
+        return true;
+    }
+#endif
+
+    const fs::path tmpZip = baseDir / "BeamMP.zip.boot.tmp";
+    bool writeOk = false;
+    {
+        std::ofstream out(tmpZip, std::ios::binary | std::ios::trunc);
+        if (out.is_open()) {
+            out.write(zipBytes.data(), static_cast<std::streamsize>(zipBytes.size()));
+            out.flush();
+            writeOk = out.good();
+        }
+    }
+    if (!writeOk) {
+        std::error_code rmEc;
+        fs::remove(tmpZip, rmEc);
+        warn("ClientMod: failed writing BeamMP.zip.boot.tmp");
+        if (notifyUiOnError) {
+            SetUiStatus("Не удалось сохранить BeamMP.zip рядом с лаунчером.", true);
+        } else {
+            restoreStatus();
+        }
+        return false;
+    }
+
+    std::error_code ec;
+    fs::rename(tmpZip, dstZip, ec);
+    if (ec) {
+        std::error_code rmEc;
+        fs::remove(tmpZip, rmEc);
+        warn("ClientMod: failed finalizing BeamMP.zip: " + ec.message());
+        if (notifyUiOnError) {
+            SetUiStatus("Не удалось сохранить BeamMP.zip: " + ec.message(), true);
+        } else {
+            restoreStatus();
+        }
+        return false;
+    }
+
+    info("ClientMod: downloaded BeamMP.zip (" + std::to_string(zipBytes.size()) + " bytes)");
+    restoreStatus();
+    return true;
 }
 
 static std::mutex gUpdateMutex;
@@ -671,6 +826,9 @@ void InitLauncher() {
     debug("Launcher Version : " + GetVer() + GetPatch());
     CheckLocalKey();
     std::thread([]() {
+        if (!options.no_download) {
+            EnsureClientModZip(false);
+        }
         CheckPrivateUpdates();
     }).detach();
 }
@@ -679,6 +837,9 @@ void InitLauncher() {
 void InitLauncher() {
     info("BeamMP Private Fork Launcher v" + GetVer() + GetPatch());
     CheckLocalKey();
+    if (!options.no_download) {
+        EnsureClientModZip(false);
+    }
     CheckPrivateUpdates();
 }
 #endif
@@ -784,12 +945,21 @@ void PreGame(const beammp_fs_string& GamePath) {
 #if defined(_WIN32)
         fs::path LocalZip = GetBP() / LR"(BeamMP.zip)";
         fs::path ZipPath = GetGamePath() / LR"(mods\multiplayer\BeamMP.zip)";
+        if (!IsUsableClientZip(LocalZip)) {
+            EnsureClientModZip(true);
+        }
 #elif defined(__linux__)
         fs::path LocalZip = GetBP() / R"(BeamMP.zip)";
         if (!fs::exists(LocalZip)) {
             LocalZip = GetBP() / R"(beammp.zip)";
         }
         fs::path ZipPath = GetGamePath() / R"(mods/multiplayer/beammp.zip)";
+        if (!IsUsableClientZip(LocalZip)) {
+            EnsureClientModZip(true);
+            if (!fs::exists(LocalZip)) {
+                LocalZip = GetBP() / R"(BeamMP.zip)";
+            }
+        }
 #endif
 
         if (fs::exists(LocalZip)) {
@@ -803,6 +973,8 @@ void PreGame(const beammp_fs_string& GamePath) {
                     error("Failed to copy local BeamMP.zip: " + ec.message());
                 }
             }
+        } else if (!fs::exists(ZipPath)) {
+            throw std::runtime_error("Отсутствует BeamMP.zip — не удалось скачать с GitHub и не найден локально.");
         } else {
             warn("Local BeamMP.zip not found next to launcher; keeping existing mods/multiplayer/BeamMP.zip");
         }
