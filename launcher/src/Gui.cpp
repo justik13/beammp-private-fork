@@ -43,7 +43,7 @@
 #include "ReleaseTag.h"
 #endif
 #ifndef LAUNCHER_RELEASE_TAG
-#define LAUNCHER_RELEASE_TAG "v0.3.0"
+#define LAUNCHER_RELEASE_TAG "v1.0.1"
 #endif
 
 namespace fs = std::filesystem;
@@ -116,11 +116,19 @@ static void CleanupDeviceD3D() {
     if (g_pd3dDevice) { g_pd3dDevice->Release(); g_pd3dDevice = nullptr; }
 }
 
+static float g_dpiScale = 1.0f;
+
 static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) {
         return true;
     }
     switch (msg) {
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+        mmi->ptMinTrackSize.x = static_cast<LONG>(460.0f * g_dpiScale);
+        mmi->ptMinTrackSize.y = static_cast<LONG>(380.0f * g_dpiScale);
+        return 0;
+    }
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) {
             return 0;
@@ -349,6 +357,7 @@ int RunLauncherGui() {
     ImGui_ImplWin32_EnableDpiAwareness();
     float dpiScale = ImGui_ImplWin32_GetDpiScaleForMonitor(::MonitorFromPoint(POINT { 0, 0 }, MONITOR_DEFAULTTOPRIMARY));
     if (dpiScale < 1.0f) dpiScale = 1.0f;
+    g_dpiScale = dpiScale;
 
     WNDCLASSEXW wc {
         sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L,

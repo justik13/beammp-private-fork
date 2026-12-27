@@ -35,6 +35,7 @@ std::string HTTP::Get(const std::string& IP, long timeoutSec) {
     if (curl) {
         CURLcode res;
         char errbuf[CURL_ERROR_SIZE];
+        curl_easy_reset(curl);
         curl_easy_setopt(curl, CURLOPT_URL, IP.c_str());
         curl_easy_setopt(curl, CURLOPT_USERAGENT, "BeamMP-Private-Fork/1.0");
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteCallback);
@@ -69,6 +70,7 @@ std::string HTTP::Post(const std::string& IP, const std::string& Fields) {
     if (curl) {
         CURLcode res;
         char errbuf[CURL_ERROR_SIZE];
+        curl_easy_reset(curl);
         curl_easy_setopt(curl, CURLOPT_URL, IP.c_str());
         curl_easy_setopt(curl, CURLOPT_USERAGENT, "BeamMP-Private-Fork/1.0");
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteCallback);

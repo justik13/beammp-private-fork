@@ -18,7 +18,7 @@
 #include "ReleaseTag.h"
 #endif
 #ifndef LAUNCHER_RELEASE_TAG
-#define LAUNCHER_RELEASE_TAG "v0.3.0"
+#define LAUNCHER_RELEASE_TAG "v1.0.1"
 #endif
 #if defined(_WIN32)
 #elif defined(__linux__)
@@ -269,7 +269,8 @@ static bool IsUpdateDeferred() {
 
 static std::mutex gUpdateMutex;
 static UpdateSnapshot gUpdateSnapshot { UpdateState::Idle, LAUNCHER_RELEASE_TAG, "", "" };
-static nlohmann::json gCachedReleaseJson;
+static std::string gCachedZipUrl;
+static std::string gCachedExeUrl;
 static std::string gCachedLatestTag;
 static bool gUpdateDownloadActive = false;
 
@@ -329,7 +330,8 @@ static void CheckPrivateUpdates() {
         }
         {
             std::lock_guard lock(gUpdateMutex);
-            gCachedReleaseJson = nlohmann::json();
+            gCachedZipUrl.clear();
+            gCachedExeUrl.clear();
             gCachedLatestTag.clear();
         }
         SetUpdateSnapshot(UpdateState::UpToDate, LatestTag);
@@ -339,7 +341,8 @@ static void CheckPrivateUpdates() {
         info("AutoUpdate: up to date (" + LatestTag + ")");
         {
             std::lock_guard lock(gUpdateMutex);
-            gCachedReleaseJson = nlohmann::json();
+            gCachedZipUrl.clear();
+            gCachedExeUrl.clear();
             gCachedLatestTag.clear();
         }
         SetUpdateSnapshot(UpdateState::UpToDate, LatestTag);
@@ -352,9 +355,34 @@ static void CheckPrivateUpdates() {
         return;
     }
 
+    std::string zipUrl;
+    std::string exeUrl;
+    for (const auto& asset : Release["assets"]) {
+        if (!asset.is_object() || !asset.contains("name") || !asset.contains("browser_download_url")
+            || !asset["name"].is_string() || !asset["browser_download_url"].is_string()) {
+            continue;
+        }
+        const std::string name = asset["name"].get<std::string>();
+        const std::string url = asset["browser_download_url"].get<std::string>();
+        if (name == "BeamMP.zip") {
+            zipUrl = url;
+        }
+#if defined(_WIN32)
+        else if (name == "BeamMP-Launcher.exe") {
+            exeUrl = url;
+        }
+#endif
+    }
+    if (zipUrl.empty() && exeUrl.empty()) {
+        warn("AutoUpdate: release " + LatestTag + " has no matching launcher/client assets.");
+        SetUpdateSnapshot(UpdateState::Error, LatestTag, "В релизе " + LatestTag + " не найдены файлы обновления.");
+        return;
+    }
+
     {
         std::lock_guard lock(gUpdateMutex);
-        gCachedReleaseJson = std::move(Release);
+        gCachedZipUrl = std::move(zipUrl);
+        gCachedExeUrl = std::move(exeUrl);
         gCachedLatestTag = LatestTag;
         gUpdateSnapshot.state = UpdateState::Available;
         gUpdateSnapshot.currentTag = EmbeddedTag;
@@ -372,14 +400,16 @@ static void RunPrivateUpdateDownload() {
         }
     } guard;
 
-    nlohmann::json Release;
+    std::string zipUrl;
+    std::string exeUrl;
     std::string LatestTag;
     {
         std::lock_guard lock(gUpdateMutex);
-        Release = gCachedReleaseJson;
+        zipUrl = gCachedZipUrl;
+        exeUrl = gCachedExeUrl;
         LatestTag = gCachedLatestTag;
     }
-    if (LatestTag.empty() || !Release.is_object() || !Release.contains("assets") || !Release["assets"].is_array()) {
+    if (LatestTag.empty() || (zipUrl.empty() && exeUrl.empty())) {
         const std::string err = "Нет данных об обновлении. Перезапустите лаунчер для повторной проверки.";
         warn("AutoUpdate: " + err);
         SetUpdateSnapshot(UpdateState::Error, LatestTag, err);
@@ -424,27 +454,19 @@ static void RunPrivateUpdateDownload() {
     bool anyAssetMatched = false;
     bool allOk = true;
     std::string firstErr;
-    for (const auto& asset : Release["assets"]) {
-        if (!asset.is_object() || !asset.contains("name") || !asset.contains("browser_download_url")) {
-            continue;
-        }
-        std::string Name = asset["name"].get<std::string>();
-        std::string Url = asset["browser_download_url"].get<std::string>();
-        if (Name == "BeamMP.zip") {
-            anyAssetMatched = true;
-            std::string ZipBytes = HTTP::Get(Url, 120);
-            if (ZipBytes.size() <= 100 || ZipBytes[0] != 'P' || ZipBytes[1] != 'K') {
-                warn("AutoUpdate: downloaded BeamMP.zip is empty or invalid, skipping.");
-                if (firstErr.empty()) firstErr = "Не удалось скачать BeamMP.zip (пустой или повреждённый файл).";
-                allOk = false;
-                continue;
-            }
-            if (IsUpdateDeferred()) {
-                info("AutoUpdate: update " + LatestTag + " deferred before replacing BeamMP.zip.");
-                SetUpdateSnapshot(UpdateState::Available, LatestTag);
-                SetUiStatus("Закройте игру или отключитесь от сервера перед обновлением.", true);
-                return;
-            }
+    if (!zipUrl.empty()) {
+        anyAssetMatched = true;
+        std::string ZipBytes = HTTP::Get(zipUrl, 120);
+        if (ZipBytes.size() <= 100 || ZipBytes[0] != 'P' || ZipBytes[1] != 'K') {
+            warn("AutoUpdate: downloaded BeamMP.zip is empty or invalid, skipping.");
+            if (firstErr.empty()) firstErr = "Не удалось скачать BeamMP.zip (пустой или повреждённый файл).";
+            allOk = false;
+        } else if (IsUpdateDeferred()) {
+            info("AutoUpdate: update " + LatestTag + " deferred before replacing BeamMP.zip.");
+            SetUpdateSnapshot(UpdateState::Available, LatestTag);
+            SetUiStatus("Закройте игру или отключитесь от сервера перед обновлением.", true);
+            return;
+        } else {
             fs::path TmpZip = BaseDir / "BeamMP.zip.new";
             fs::path DstZip = BaseDir / "BeamMP.zip";
             bool writeOk = false;
@@ -460,36 +482,35 @@ static void RunPrivateUpdateDownload() {
                 fs::remove(TmpZip, rmEc);
                 if (firstErr.empty()) firstErr = "Не удалось записать BeamMP.zip.new на диск.";
                 allOk = false;
-                continue;
-            }
-            std::error_code ec;
-            fs::rename(TmpZip, DstZip, ec);
-            if (ec) {
-                warn("AutoUpdate: failed to replace BeamMP.zip: " + ec.message());
-                std::error_code rmEc;
-                fs::remove(TmpZip, rmEc);
-                if (firstErr.empty()) firstErr = "Не удалось заменить BeamMP.zip: " + ec.message();
-                allOk = false;
             } else {
-                info("AutoUpdate: updated BeamMP.zip (" + std::to_string(ZipBytes.size()) + " bytes)");
+                std::error_code ec;
+                fs::rename(TmpZip, DstZip, ec);
+                if (ec) {
+                    warn("AutoUpdate: failed to replace BeamMP.zip: " + ec.message());
+                    std::error_code rmEc;
+                    fs::remove(TmpZip, rmEc);
+                    if (firstErr.empty()) firstErr = "Не удалось заменить BeamMP.zip: " + ec.message();
+                    allOk = false;
+                } else {
+                    info("AutoUpdate: updated BeamMP.zip (" + std::to_string(ZipBytes.size()) + " bytes)");
+                }
             }
         }
+    }
 #if defined(_WIN32)
-        else if (Name == "BeamMP-Launcher.exe") {
-            anyAssetMatched = true;
-            std::string ExeBytes = HTTP::Get(Url, 120);
-            if (ExeBytes.size() <= 100000 || ExeBytes[0] != 'M' || ExeBytes[1] != 'Z') {
-                warn("AutoUpdate: downloaded BeamMP-Launcher.exe is empty or invalid PE, skipping.");
-                if (firstErr.empty()) firstErr = "Не удалось скачать BeamMP-Launcher.exe (некорректный файл).";
-                allOk = false;
-                continue;
-            }
-            if (IsUpdateDeferred()) {
-                info("AutoUpdate: update " + LatestTag + " deferred before replacing BeamMP-Launcher.exe.");
-                SetUpdateSnapshot(UpdateState::Available, LatestTag);
-                SetUiStatus("Закройте игру или отключитесь от сервера перед обновлением.", true);
-                return;
-            }
+    if (!exeUrl.empty()) {
+        anyAssetMatched = true;
+        std::string ExeBytes = HTTP::Get(exeUrl, 120);
+        if (ExeBytes.size() <= 100000 || ExeBytes[0] != 'M' || ExeBytes[1] != 'Z') {
+            warn("AutoUpdate: downloaded BeamMP-Launcher.exe is empty or invalid PE, skipping.");
+            if (firstErr.empty()) firstErr = "Не удалось скачать BeamMP-Launcher.exe (некорректный файл).";
+            allOk = false;
+        } else if (IsUpdateDeferred()) {
+            info("AutoUpdate: update " + LatestTag + " deferred before replacing BeamMP-Launcher.exe.");
+            SetUpdateSnapshot(UpdateState::Available, LatestTag);
+            SetUiStatus("Закройте игру или отключитесь от сервера перед обновлением.", true);
+            return;
+        } else {
             fs::path NewExe = BaseDir / "new_launcher.exe";
             fs::path BackExe = BaseDir / "BeamMP-Launcher.back";
             bool writeOk = false;
@@ -505,45 +526,44 @@ static void RunPrivateUpdateDownload() {
                 fs::remove(NewExe, rmEc);
                 if (firstErr.empty()) firstErr = "Не удалось записать new_launcher.exe на диск.";
                 allOk = false;
-                continue;
-            }
-            if (IsUpdateDeferred()) {
+            } else if (IsUpdateDeferred()) {
                 std::error_code rmEc;
                 fs::remove(NewExe, rmEc);
                 info("AutoUpdate: update " + LatestTag + " deferred before swapping launcher.");
                 SetUpdateSnapshot(UpdateState::Available, LatestTag);
                 SetUiStatus("Закройте игру или отключитесь от сервера перед обновлением.", true);
                 return;
-            }
-            std::error_code ec;
-            fs::remove(BackExe, ec);
-            ec.clear();
-            fs::rename(CurExe, BackExe, ec);
-            if (!ec) {
-                fs::rename(NewExe, CurExe, ec);
+            } else {
+                std::error_code ec;
+                fs::remove(BackExe, ec);
+                ec.clear();
+                fs::rename(CurExe, BackExe, ec);
                 if (!ec) {
-                    info("AutoUpdate: updated launcher to " + LatestTag);
-                    updatedExe = true;
-                } else {
-                    error("AutoUpdate: failed moving new launcher in place: " + ec.message());
-                    std::error_code rollbackEc;
-                    fs::rename(BackExe, CurExe, rollbackEc);
-                    if (rollbackEc) {
-                        error("AutoUpdate: rollback failed: " + rollbackEc.message());
+                    fs::rename(NewExe, CurExe, ec);
+                    if (!ec) {
+                        info("AutoUpdate: updated launcher to " + LatestTag);
+                        updatedExe = true;
+                    } else {
+                        error("AutoUpdate: failed moving new launcher in place: " + ec.message());
+                        std::error_code rollbackEc;
+                        fs::rename(BackExe, CurExe, rollbackEc);
+                        if (rollbackEc) {
+                            error("AutoUpdate: rollback failed: " + rollbackEc.message());
+                        }
+                        if (firstErr.empty()) firstErr = "Не удалось установить BeamMP-Launcher.exe: " + ec.message();
+                        allOk = false;
                     }
-                    if (firstErr.empty()) firstErr = "Не удалось установить BeamMP-Launcher.exe: " + ec.message();
+                } else {
+                    warn("AutoUpdate: could not rename current launcher: " + ec.message());
+                    std::error_code rmEc;
+                    fs::remove(NewExe, rmEc);
+                    if (firstErr.empty()) firstErr = "Не удалось переименовать текущий BeamMP-Launcher.exe: " + ec.message();
                     allOk = false;
                 }
-            } else {
-                warn("AutoUpdate: could not rename current launcher: " + ec.message());
-                std::error_code rmEc;
-                fs::remove(NewExe, rmEc);
-                if (firstErr.empty()) firstErr = "Не удалось переименовать текущий BeamMP-Launcher.exe: " + ec.message();
-                allOk = false;
             }
         }
-#endif
     }
+#endif
 
     if (anyAssetMatched && allOk) {
         std::ofstream vf(VerFile, std::ios::trunc);

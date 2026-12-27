@@ -357,6 +357,35 @@ local function handleBinaryPos(rawData)
 	local isTeleport = bit.band(flags, 0x01) ~= 0
 	local arrMs = nowMs()
 	local sendMs = tonumber(recvPkt.sendMs)
+	local px = tonumber(recvPkt.pos[0])
+	local py = tonumber(recvPkt.pos[1])
+	local pz = tonumber(recvPkt.pos[2])
+	local vx = tonumber(recvPkt.vel[0])
+	local vy = tonumber(recvPkt.vel[1])
+	local vz = tonumber(recvPkt.vel[2])
+	local qx = tonumber(recvPkt.rot[0])
+	local qy = tonumber(recvPkt.rot[1])
+	local qz = tonumber(recvPkt.rot[2])
+	local qw = tonumber(recvPkt.rot[3])
+	local rvx = tonumber(recvPkt.rvel[0])
+	local rvy = tonumber(recvPkt.rvel[1])
+	local rvz = tonumber(recvPkt.rvel[2])
+	if not (sendMs == sendMs and math.abs(sendMs) ~= math.huge
+		and px == px and math.abs(px) ~= math.huge
+		and py == py and math.abs(py) ~= math.huge
+		and pz == pz and math.abs(pz) ~= math.huge
+		and vx == vx and math.abs(vx) ~= math.huge
+		and vy == vy and math.abs(vy) ~= math.huge
+		and vz == vz and math.abs(vz) ~= math.huge
+		and qx == qx and math.abs(qx) ~= math.huge
+		and qy == qy and math.abs(qy) ~= math.huge
+		and qz == qz and math.abs(qz) ~= math.huge
+		and qw == qw and math.abs(qw) ~= math.huge
+		and rvx == rvx and math.abs(rvx) ~= math.huge
+		and rvy == rvy and math.abs(rvy) ~= math.huge
+		and rvz == rvz and math.abs(rvz) ~= math.huge) then
+		return
+	end
 
 	local st = getOrCreateBuf(serverVehicleID)
 	local genChanged = (st.lastGen ~= nil and st.lastGen ~= gen)
@@ -397,19 +426,19 @@ local function handleBinaryPos(rawData)
 		sendMs = sendMs,
 		flags = flags,
 		simSpeed = math.max(tonumber(recvPkt.simSpeedQ) / 100.0, 0.01),
-		px = tonumber(recvPkt.pos[0]),
-		py = tonumber(recvPkt.pos[1]),
-		pz = tonumber(recvPkt.pos[2]),
-		vx = tonumber(recvPkt.vel[0]),
-		vy = tonumber(recvPkt.vel[1]),
-		vz = tonumber(recvPkt.vel[2]),
-		qx = tonumber(recvPkt.rot[0]),
-		qy = tonumber(recvPkt.rot[1]),
-		qz = tonumber(recvPkt.rot[2]),
-		qw = tonumber(recvPkt.rot[3]),
-		rvx = tonumber(recvPkt.rvel[0]),
-		rvy = tonumber(recvPkt.rvel[1]),
-		rvz = tonumber(recvPkt.rvel[2]),
+		px = px,
+		py = py,
+		pz = pz,
+		vx = vx,
+		vy = vy,
+		vz = vz,
+		qx = qx,
+		qy = qy,
+		qz = qz,
+		qw = qw,
+		rvx = rvx,
+		rvy = rvy,
+		rvz = rvz,
 		steer = tonumber(recvPkt.steerQ) / 32767.0,
 		throttle = tonumber(recvPkt.throttleQ) / 255.0,
 		brake = tonumber(recvPkt.brakeQ) / 255.0,
@@ -417,21 +446,6 @@ local function handleBinaryPos(rawData)
 		senderRttMs = st.senderRttMs,
 		gen = gen,
 	}
-	if not (item.px == item.px and math.abs(item.px) ~= math.huge
-		and item.py == item.py and math.abs(item.py) ~= math.huge
-		and item.pz == item.pz and math.abs(item.pz) ~= math.huge
-		and item.vx == item.vx and math.abs(item.vx) ~= math.huge
-		and item.vy == item.vy and math.abs(item.vy) ~= math.huge
-		and item.vz == item.vz and math.abs(item.vz) ~= math.huge
-		and item.qx == item.qx and math.abs(item.qx) ~= math.huge
-		and item.qy == item.qy and math.abs(item.qy) ~= math.huge
-		and item.qz == item.qz and math.abs(item.qz) ~= math.huge
-		and item.qw == item.qw and math.abs(item.qw) ~= math.huge
-		and item.rvx == item.rvx and math.abs(item.rvx) ~= math.huge
-		and item.rvy == item.rvy and math.abs(item.rvy) ~= math.huge
-		and item.rvz == item.rvz and math.abs(item.rvz) ~= math.huge) then
-		return
-	end
 
 	if isTeleport or genChanged or streamReset then
 		st.ring = {}

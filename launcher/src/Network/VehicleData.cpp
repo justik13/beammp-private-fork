@@ -102,13 +102,26 @@ void UDPClientMain(const std::string& IP, int Port) {
     }
 #endif
 
+    std::string resolvedIp = GetAddr(IP);
+    if (resolvedIp.empty() || resolvedIp == "DNS") {
+        error("UDPClientMain: failed to resolve server address '" + IP + "'");
+        WSACleanup();
+        return;
+    }
+
     {
         std::scoped_lock lock(UDPSendMutex);
         delete ToServer;
         ToServer = new sockaddr_in {};
         ToServer->sin_family = AF_INET;
         ToServer->sin_port = htons(Port);
-        inet_pton(AF_INET, IP.c_str(), &ToServer->sin_addr);
+        if (inet_pton(AF_INET, resolvedIp.c_str(), &ToServer->sin_addr) != 1) {
+            error("UDPClientMain: invalid IPv4 address '" + resolvedIp + "'");
+            delete ToServer;
+            ToServer = nullptr;
+            WSACleanup();
+            return;
+        }
         UDPSock.store(static_cast<uint64_t>(socket(AF_INET, SOCK_DGRAM, 0)));
     }
     std::future<void> magicSend;

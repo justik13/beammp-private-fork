@@ -25,7 +25,6 @@ std::string GetAddr(const std::string& IP) {
     WSADATA wsaData;
     if (WSAStartup(514, &wsaData) != 0) {
         error("WSA Startup Failed!");
-        WSACleanup();
         return "";
     }
 #endif
