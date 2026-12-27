@@ -29,12 +29,14 @@
 #include "Startup.h"
 #include <Utils.h>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <string_view>
 #include <thread>
 
 #include "hashpp.h"
@@ -67,20 +69,117 @@ void Abord() {
     info("Terminated!");
 }
 
+namespace {
+
+constexpr std::string_view kForkProtocolVersion = "fork-1";
+
+bool IsLowerHex64(const std::string& s) {
+    if (s.size() != 64) {
+        return false;
+    }
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string TranslateAuthError(const std::string& msg) {
+    if (msg.find("Protocol version mismatch") != std::string::npos) {
+        return "Несовместимая версия протокола: сервер требует fork-1. Обновите лаунчер или сервер.";
+    }
+    if (msg.find("Too many failed authentication attempts") != std::string::npos) {
+        std::string secs;
+        const std::string marker = "Try again in ";
+        size_t pos = msg.find(marker);
+        if (pos != std::string::npos) {
+            size_t start = pos + marker.size();
+            while (start < msg.size() && msg[start] >= '0' && msg[start] <= '9') {
+                secs.push_back(msg[start]);
+                ++start;
+            }
+        }
+        if (!secs.empty()) {
+            return "Слишком много неудачных попыток входа. Повторите через " + secs + " сек.";
+        }
+        return "Слишком много неудачных попыток входа. Повторите позже.";
+    }
+    if (msg.find("Invalid server password") != std::string::npos) {
+        return "Неверный пароль сервера.";
+    }
+    if (msg.find("Invalid nickname") != std::string::npos) {
+        return "Некорректный никнейм.";
+    }
+    if (msg.find("Outdated version") != std::string::npos) {
+        return "Устаревшая версия лаунчера. Обновите лаунчер.";
+    }
+    return msg;
+}
+
+} // namespace
+
 std::string Auth(SOCKET Sock) {
     TCPSend("VC" + GetVer(), Sock);
 
     auto Res = TCPRcv(Sock);
 
-    if (Res.empty() || Res[0] == 'E' || Res[0] == 'K') {
+    if (Res.empty()) {
+        Abord();
+        CoreSend("L");
+        return "";
+    }
+    if (Res[0] == 'E' || Res[0] == 'K') {
+        UUl(TranslateAuthError(Res.substr(1)));
         Abord();
         CoreSend("L");
         return "";
     }
 
+    if (Res.size() < 2 || Res[0] != 'A') {
+        UUl("Несовместимая версия протокола: сервер не поддерживает fork-1. Обновите сервер.");
+        Abord();
+        CoreSend("L");
+        return "";
+    }
+
+    nlohmann::json challenge = nlohmann::json::parse(Res.substr(1), nullptr, false);
+    if (challenge.is_discarded() || !challenge.is_object()
+        || !challenge.contains("proto") || !challenge["proto"].is_string()
+        || !challenge.contains("nonce") || !challenge["nonce"].is_string()
+        || !challenge.contains("pw") || !challenge["pw"].is_boolean()) {
+        UUl("Несовместимая версия протокола: сервер не поддерживает fork-1. Обновите сервер.");
+        Abord();
+        CoreSend("L");
+        return "";
+    }
+
+    const std::string serverProto = challenge["proto"].get<std::string>();
+    const std::string nonce = challenge["nonce"].get<std::string>();
+    const bool needsPassword = challenge["pw"].get<bool>();
+
+    if (serverProto != kForkProtocolVersion || !IsLowerHex64(nonce)) {
+        UUl("Несовместимая версия протокола: сервер требует fork-1. Обновите лаунчер или сервер.");
+        Abord();
+        CoreSend("L");
+        return "";
+    }
+
+    std::string passwordHash;
+    if (needsPassword) {
+        passwordHash = Utils::GetSha256HashReallyFast(nonce + ":" + ServerPassword, beammp_wide("auth"));
+        if (!IsLowerHex64(passwordHash)) {
+            UUl("Ошибка вычисления хэша пароля.");
+            Abord();
+            CoreSend("L");
+            return "";
+        }
+    }
+
     nlohmann::json authPayload = {
-        { "u", Username.empty() ? ConfiguredNickname : Username },
-        { "p", ServerPassword }
+        { "h", passwordHash },
+        { "proto", kForkProtocolVersion },
+        { "u", Username.empty() ? ConfiguredNickname : Username }
     };
     TCPSend(authPayload.dump(), Sock);
     if (Terminate) {
@@ -89,19 +188,33 @@ std::string Auth(SOCKET Sock) {
     }
 
     Res = TCPRcv(Sock);
-    if (Res.empty() || Res[0] != 'P') {
+    if (Res.empty()) {
+        Abord();
+        CoreSend("L");
+        return "";
+    }
+    if (Res[0] == 'E' || Res[0] == 'K') {
+        UUl(TranslateAuthError(Res.substr(1)));
+        Abord();
+        CoreSend("L");
+        return "";
+    }
+    if (Res[0] != 'P') {
+        UUl("Ошибка авторизации: неожиданный ответ сервера.");
         Abord();
         CoreSend("L");
         return "";
     }
 
     Res = Res.substr(1);
-    if (Res.find_first_not_of("0123456789") == std::string::npos) {
-        ClientID = std::stoi(Res);
+    int parsedClientId = -1;
+    auto [idPtr, idEc] = std::from_chars(Res.data(), Res.data() + Res.size(), parsedClientId);
+    if (!Res.empty() && idEc == std::errc {} && idPtr == Res.data() + Res.size() && parsedClientId >= 0) {
+        ClientID.store(parsedClientId);
     } else {
         Abord();
         CoreSend("L");
-        UUl("Authentication failed!");
+        UUl("Ошибка авторизации!");
         return "";
     }
     TCPSend("SR", Sock);
@@ -121,6 +234,7 @@ std::string Auth(SOCKET Sock) {
     }
 
     if (Res[0] == 'E' || Res[0] == 'K') {
+        UUl(TranslateAuthError(Res.substr(1)));
         Abord();
         CoreSend("L");
         return "";
@@ -202,36 +316,6 @@ std::vector<char> TCPRcvRaw(SOCKET Sock, uint64_t& GRcv, uint64_t Size) {
     } while (Rcv < Size && !Terminate);
     return File;
 }
-void MultiKill(SOCKET Sock, SOCKET Sock1) {
-    KillSocket(Sock1);
-    KillSocket(Sock);
-    Terminate = true;
-}
-SOCKET InitDSock() {
-    SOCKET DSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    SOCKADDR_IN ServerAddr;
-    if (DSock < 1) {
-        KillSocket(DSock);
-        Terminate = true;
-        return 0;
-    }
-    ServerAddr.sin_family = AF_INET;
-    ServerAddr.sin_port = htons(LastPort);
-    inet_pton(AF_INET, LastIP.c_str(), &ServerAddr.sin_addr);
-    if (connect(DSock, (SOCKADDR*)&ServerAddr, sizeof(ServerAddr)) != 0) {
-        KillSocket(DSock);
-        Terminate = true;
-        return 0;
-    }
-    char Code[2] = { 'D', char(ClientID) };
-    if (send(DSock, Code, 2, 0) != 2) {
-        KillSocket(DSock);
-        Terminate = true;
-        return 0;
-    }
-    return DSock;
-}
-
 std::vector<char> SingleNormalDownload(SOCKET MSock, uint64_t Size, const std::string& Name) {
     DownloadSpeed = 0;
 
@@ -259,57 +343,6 @@ std::vector<char> SingleNormalDownload(SOCKET MSock, uint64_t Size, const std::s
 
     Au.join();
     return MData;
-}
-
-std::vector<char> MultiDownload(SOCKET MSock, SOCKET DSock, uint64_t Size, const std::string& Name) {
-    DownloadSpeed = 0;
-
-    uint64_t GRcv = 0;
-
-    uint64_t MSize = Size / 2;
-    uint64_t DSize = Size - MSize;
-
-    std::thread Au([&] { AsyncUpdate(GRcv, Size, Name); });
-
-    const std::vector<char> MData = TCPRcvRaw(MSock, GRcv, MSize);
-
-    if (MData.empty()) {
-        MultiKill(MSock, DSock);
-        Terminate = true;
-        Au.join();
-        return {};
-    }
-
-    const std::vector<char> DData = TCPRcvRaw(DSock, GRcv, DSize);
-
-    if (DData.empty()) {
-        MultiKill(MSock, DSock);
-        Terminate = true;
-        Au.join();
-        return {};
-    }
-
-    // ensure that GRcv is good before joining the async update thread
-    GRcv = MData.size() + DData.size();
-    if (GRcv != Size) {
-        error("Something went wrong during download; didn't get enough data. Expected " + std::to_string(Size) + " bytes, got " + std::to_string(GRcv) + " bytes instead");
-        Terminate = true;
-        Au.join();
-        return {};
-    }
-
-    Au.join();
-
-    std::vector<char> Result {};
-    Result.insert(Result.begin(), MData.begin(), MData.end());
-    Result.insert(Result.end(), DData.begin(), DData.end());
-    return Result;
-}
-
-void InvalidResource(const std::string& File) {
-    UUl("Invalid mod \"" + File + "\"");
-    warn("The server tried to sync \"" + File + "\" that is not a .zip file!");
-    Terminate = true;
 }
 
 struct ModInfo {
@@ -623,171 +656,26 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
 
 void SyncResources(SOCKET Sock) {
     std::string Ret = Auth(Sock);
+    if (Ret.empty()) {
+        return;
+    }
 
     debug("Mod info: " + Ret);
 
-    if (Ret.starts_with("R")) {
-        debug("This server is likely outdated, not trying to parse new mod info format");
-    } else {
-        auto ParsedInfo = ModInfo::ParseModInfosFromPacket(Ret);
-        if (!ParsedInfo.has_value()) {
-            error("Invalid mod info");
-            Terminate = true;
-            return;
-        }
-        auto [success, modInfo] = ParsedInfo.value();
-
-        if (success) {
-            NewSyncResources(Sock, Ret, modInfo);
-            return;
-        }
-    }
-
-    if (Ret.empty())
+    auto ParsedInfo = ModInfo::ParseModInfosFromPacket(Ret);
+    if (!ParsedInfo.has_value()) {
+        error("Invalid mod info");
+        UUl("Некорректный список модов от сервера.");
+        Terminate = true;
         return;
-
-    if (!SecurityWarning())
+    }
+    auto [success, modInfo] = ParsedInfo.value();
+    if (!success) {
+        error("Unsupported legacy mod list format");
+        UUl("Несовместимый формат списка модов: требуется сервер fork-1.");
+        Terminate = true;
         return;
-
-    info("Checking Resources...");
-    CheckForDir();
-
-    std::vector<std::string> list = Utils::Split(Ret, ";");
-    std::vector<std::string> FNames(list.begin(), list.begin() + (list.size() / 2));
-    std::vector<std::string> FSizes(list.begin() + (list.size() / 2), list.end());
-    list.clear();
-    Ret.clear();
-
-    int Amount = 0, Pos = 0;
-    std::filesystem::path PathToSaveTo;
-    std::string t;
-    for (const std::string& name : FNames) {
-        if (!name.empty()) {
-            t += name.substr(name.find_last_of('/') + 1) + ";";
-        }
-    }
-    if (t.empty())
-        CoreSend("L");
-    else
-        CoreSend("L" + t);
-    t.clear();
-    for (auto FN = FNames.begin(), FS = FSizes.begin(); FN != FNames.end() && !Terminate; ++FN, ++FS) {
-        auto pos = FN->find_last_of('/');
-        auto ZIP = FN->find(".zip");
-        if (ZIP == std::string::npos || FN->length() - ZIP != 4) {
-            InvalidResource(*FN);
-            return;
-        }
-        if (pos == std::string::npos)
-            continue;
-        Amount++;
-    }
-    if (!FNames.empty())
-        info("Syncing...");
-    SOCKET DSock = InitDSock();
-    for (auto FN = FNames.begin(), FS = FSizes.begin(); FN != FNames.end() && !Terminate; ++FN, ++FS) {
-        auto pos = FN->find_last_of('/');
-        if (pos != std::string::npos) {
-            PathToSaveTo = CachingDirectory / std::filesystem::path(*FN).filename();
-        } else {
-            continue;
-        }
-        Pos++;
-        auto FileSize = std::stoull(*FS);
-        if (fs::exists(PathToSaveTo)) {
-            if (FS->find_first_not_of("0123456789") != std::string::npos)
-                continue;
-            if (fs::file_size(PathToSaveTo) == FileSize) {
-                UpdateUl(false, std::to_string(Pos) + "/" + std::to_string(Amount) + ": " + PathToSaveTo.filename().string());
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                try {
-                    if (!fs::exists(GetGamePath() / beammp_wide("mods/multiplayer"))) {
-                        fs::create_directories(GetGamePath() / beammp_wide("mods/multiplayer"));
-                    }
-                    auto modname = PathToSaveTo.filename().string();
-#if defined(__linux__)
-                    // Linux version of the game doesnt support uppercase letters in mod names
-                    for (char& c : modname) {
-                        c = ::tolower(c);
-                    }
-#endif
-                    auto name = GetGamePath() / beammp_wide("mods/multiplayer") / Utils::ToWString(modname);
-                    auto tmp_name = name;
-                    tmp_name += L".tmp";
-                    fs::copy_file(PathToSaveTo, tmp_name, fs::copy_options::overwrite_existing);
-                    fs::rename(tmp_name, name);
-                    UpdateModUsage(modname);
-                } catch (std::exception& e) {
-                    error("Failed copy to the mods folder! " + std::string(e.what()));
-                    Terminate = true;
-                    continue;
-                }
-                WaitForConfirm();
-                continue;
-            } else
-                fs::remove(PathToSaveTo.wstring());
-        }
-        CheckForDir();
-        std::string FName = PathToSaveTo.filename().string();
-        do {
-            debug("Loading file '" + FName + "' to '" + PathToSaveTo.string() + "'");
-            TCPSend("f" + *FN, Sock);
-
-            std::string Data = TCPRcv(Sock);
-            if (Data == "CO" || Terminate) {
-                Terminate = true;
-                UUl("Server cannot find " + FName);
-                break;
-            }
-
-            std::string Name = std::to_string(Pos) + "/" + std::to_string(Amount) + ": " + FName;
-
-            std::vector<char> DownloadedFile = MultiDownload(Sock, DSock, FileSize, Name);
-
-            if (Terminate)
-                break;
-            UpdateUl(false, std::to_string(Pos) + "/" + std::to_string(Amount) + ": " + FName);
-
-            // 1. write downloaded file to disk
-            {
-                std::ofstream OutFile(PathToSaveTo, std::ios::binary | std::ios::trunc);
-                OutFile.write(DownloadedFile.data(), DownloadedFile.size());
-            }
-            // 2. verify size
-            if (std::filesystem::file_size(PathToSaveTo) != DownloadedFile.size()) {
-                error(beammp_wide("Failed to write the entire file '") + beammp_fs_string(PathToSaveTo) + beammp_wide("' correctly (file size mismatch)"));
-                Terminate = true;
-            }
-        } while (fs::file_size(PathToSaveTo) != std::stoull(*FS) && !Terminate);
-        if (!Terminate) {
-            if (!fs::exists(GetGamePath() / beammp_wide("mods/multiplayer"))) {
-                fs::create_directories(GetGamePath() / beammp_wide("mods/multiplayer"));
-            }
-
-// Linux version of the game doesnt support uppercase letters in mod names
-#if defined(__linux__)
-            for (char& c : FName) {
-                c = ::tolower(c);
-            }
-#endif
-
-            auto name = GetGamePath() / beammp_wide("mods/multiplayer") / Utils::ToWString(FName);
-            auto tmp_name = name;
-            tmp_name += L".tmp";
-
-            fs::copy_file(PathToSaveTo, tmp_name, fs::copy_options::overwrite_existing);
-            fs::rename(tmp_name, name);
-            UpdateModUsage(FN->substr(pos));
-        }
-        WaitForConfirm();
     }
 
-    KillSocket(DSock);
-    if (!Terminate) {
-        TCPSend("Done", Sock);
-        info("Done!");
-    } else {
-        SetUlStatus("Ulstart");
-        info("Connection Terminated!");
-    }
+    NewSyncResources(Sock, Ret, modInfo);
 }

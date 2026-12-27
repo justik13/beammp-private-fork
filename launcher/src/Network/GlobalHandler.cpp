@@ -23,14 +23,17 @@
 
 #include "Logger.h"
 #include "Options.h"
+#include <atomic>
 #include <charconv>
+#include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
-#include "Options.h"
-#include <chrono>
 
-std::chrono::time_point<std::chrono::high_resolution_clock> PingStart, PingEnd;
+std::atomic<int64_t> PingStartNs { 0 };
+static std::atomic<uint64_t> gAutoPingGen { 0 };
+static std::atomic<bool> gAutoPingStop { false };
 bool GConnected = false;
 bool CServer = true;
 SOCKET CSocket = -1;
@@ -101,16 +104,18 @@ void ServerSend(std::string Data, bool Rel) {
 }
 
 void NetReset() {
+    gAutoPingStop.store(true);
+    ++gAutoPingGen;
     TCPTerminate = false;
     GConnected = false;
     Terminate = false;
     SetUlStatus("Ulstart");
     MStatus = " ";
-    if (UDPSock != (SOCKET)(-1)) {
-        debug("Terminating UDP Socket: " + std::to_string(TCPSock));
-        KillSocket(UDPSock);
+    SOCKET deadUdp = static_cast<SOCKET>(UDPSock.exchange(static_cast<uint64_t>(-1)));
+    if (deadUdp != static_cast<SOCKET>(-1)) {
+        debug("Terminating UDP Socket: " + std::to_string(deadUdp));
+        KillSocket(deadUdp);
     }
-    UDPSock = -1;
     if (TCPSock != (SOCKET)(-1)) {
         debug("Terminating TCP Socket: " + std::to_string(TCPSock));
         KillSocket(TCPSock);
@@ -144,9 +149,10 @@ SOCKET SetupListener() {
     hints.ai_protocol = IPPROTO_TCP;
     hints.ai_flags = AI_PASSIVE;
     iRes = getaddrinfo(nullptr, std::to_string(options.port + 1).c_str(), &hints, &result);
-    if (iRes != 0) {
+    if (iRes != 0 || result == nullptr) {
         error("(Proxy) info failed with error: " + std::to_string(iRes));
         WSACleanup();
+        return -1;
     }
     GSocket = socket(result->ai_family, result->ai_socktype, result->ai_protocol);
     if (GSocket == -1) {
@@ -160,6 +166,7 @@ SOCKET SetupListener() {
         error("(Proxy) bind failed with error: " + std::to_string(WSAGetLastError()));
         freeaddrinfo(result);
         KillSocket(GSocket);
+        GSocket = -1;
         WSACleanup();
         return -1;
     }
@@ -168,19 +175,26 @@ SOCKET SetupListener() {
     if (iRes == SOCKET_ERROR) {
         error("(Proxy) listen failed with error: " + std::to_string(WSAGetLastError()));
         KillSocket(GSocket);
+        GSocket = -1;
         WSACleanup();
         return -1;
     }
     return GSocket;
 }
-void AutoPing() {
-    while (!Terminate) {
+void AutoPing(uint64_t myGen) {
+    while (!Terminate && !gAutoPingStop.load() && gAutoPingGen.load() == myGen) {
         ServerSend("p", false);
-        PingStart = std::chrono::high_resolution_clock::now();
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        PingStartNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        for (int i = 0; i < 10; ++i) {
+            if (Terminate || gAutoPingStop.load() || gAutoPingGen.load() != myGen) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
 }
-int ClientID = -1;
+std::atomic<int> ClientID { -1 };
 void ParserAsync(std::string_view Data) {
     if (Data.empty())
         return;
@@ -188,13 +202,16 @@ void ParserAsync(std::string_view Data) {
     if (Data.length() > 1)
         SubCode = Data.at(1);
     switch (Code) {
-    case 'p':
-        PingEnd = std::chrono::high_resolution_clock::now();
-        if (PingStart > PingEnd)
+    case 'p': {
+        int64_t pingEndNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        int64_t pingStartNs = PingStartNs.load();
+        if (pingStartNs <= 0 || pingStartNs > pingEndNs)
             ping = 0;
         else
-            ping = int(std::chrono::duration_cast<std::chrono::milliseconds>(PingEnd - PingStart).count());
+            ping = int((pingEndNs - pingStartNs) / 1000000LL);
         return;
+    }
     case 'M':
         MStatus = Data;
         SetUlStatus("Uldone");
@@ -211,11 +228,19 @@ void ServerParser(std::string_view Data) {
     ParserAsync(Data);
 }
 void NetMain(const std::string& IP, int Port) {
-    std::thread Ping(AutoPing);
-    Ping.detach();
+    gAutoPingStop.store(false);
+    const uint64_t pingGen = ++gAutoPingGen;
+    std::thread Ping(AutoPing, pingGen);
     UDPClientMain(IP, Port);
+    gAutoPingStop.store(true);
+    if (gAutoPingGen.load() == pingGen) {
+        ++gAutoPingGen;
+    }
     CServer = true;
     Terminate = true;
+    if (Ping.joinable()) {
+        Ping.join();
+    }
     info("Connection Terminated!");
 }
 void TCPGameServer(const std::string& IP, int Port) {
@@ -276,7 +301,13 @@ void TCPGameServer(const std::string& IP, int Port) {
         NetMainThread->join();
         debug("Net main thread done");
     }
-    if (CSocket != SOCKET_ERROR)
+    if (CSocket != static_cast<SOCKET>(-1)) {
         KillSocket(CSocket);
+        CSocket = static_cast<SOCKET>(-1);
+    }
+    if (GSocket != static_cast<SOCKET>(-1)) {
+        KillSocket(GSocket);
+        GSocket = static_cast<SOCKET>(-1);
+    }
     debug("END OF GAME SERVER");
 }
