@@ -11,7 +11,25 @@
 #include <string>
 #include <vector>
 
+enum class UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Error
+};
+
+struct UpdateSnapshot {
+    UpdateState state = UpdateState::Idle;
+    std::string currentTag;
+    std::string latestTag;
+    std::string errorMsg;
+};
+
 void InitLauncher();
+UpdateSnapshot GetUpdateSnapshot();
+void StartPrivateUpdateDownload();
 beammp_fs_string GetEP(const beammp_fs_char* P = nullptr);
 std::filesystem::path GetBP(const beammp_fs_char* P = nullptr);
 std::filesystem::path GetGamePath();

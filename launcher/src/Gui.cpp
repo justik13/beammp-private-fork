@@ -470,9 +470,13 @@ int RunLauncherGui() {
 
         bool statusIsErr = false;
         std::string statusText = GetUiStatus(statusIsErr);
+        const UpdateSnapshot updateSnap = GetUpdateSnapshot();
+        const bool showUpdateBtn = (updateSnap.state == UpdateState::Available) || (updateSnap.state == UpdateState::Downloading);
 
         ImGui::BeginChild("##TabArea", ImVec2(0, bodyH), false);
 
+        const float tabBarTopY = ImGui::GetCursorPosY();
+        const float tabBarH = ImGui::GetFrameHeight();
         if (ImGui::BeginTabBar("##MainTabs")) {
             // ==================== TAB 1: ПОДКЛЮЧЕНИЕ ====================
             if (ImGui::BeginTabItem("Подключение")) {
@@ -707,7 +711,7 @@ int RunLauncherGui() {
                 }
 
                 ImGui::Spacing();
-                ImGui::Checkbox("Автообновление", &autoUpdateVal);
+                ImGui::Checkbox("Проверять обновления при запуске", &autoUpdateVal);
 
                 ImGui::Spacing();
                 ImGui::Separator();
@@ -744,6 +748,41 @@ int RunLauncherGui() {
             }
 
             ImGui::EndTabBar();
+        }
+
+        if (showUpdateBtn) {
+            const bool isDownloading = (updateSnap.state == UpdateState::Downloading);
+            const char* updText = isDownloading ? "Обновление..." : "Обновить";
+            const char* updLabel = isDownloading ? "Обновление...##TopUpdate" : "Обновить##TopUpdate";
+            const float padX = 8.0f * dpiScale;
+            const float padY = 2.0f * dpiScale;
+            const float updW = ImGui::CalcTextSize(updText).x + padX * 2.0f;
+            const float updH = ImGui::GetTextLineHeight() + padY * 2.0f;
+            const float rightX = ImGui::GetWindowContentRegionMax().x;
+            const ImVec2 savedCursor = ImGui::GetCursorPos();
+            ImGui::SetCursorPos(ImVec2(std::max(180.0f * dpiScale, rightX - updW), tabBarTopY + std::max(0.0f, (tabBarH - updH) * 0.5f)));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padX, padY));
+            if (isDownloading) {
+                ImGui::BeginDisabled();
+            }
+            if (AccentButton(updLabel, ImVec2(updW, updH))) {
+                connectErr.clear();
+                StartPrivateUpdateDownload();
+            }
+            if (isDownloading) {
+                ImGui::EndDisabled();
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                const std::string tip = "Доступно обновление: "
+                    + (updateSnap.currentTag.empty() ? std::string(LAUNCHER_RELEASE_TAG) : updateSnap.currentTag)
+                    + " -> " + updateSnap.latestTag;
+                ImGui::PopStyleVar();
+                ImGui::SetTooltip("%s", tip.c_str());
+            } else {
+                ImGui::PopStyleVar();
+            }
+            ImGui::SetCursorPos(savedCursor);
+            ImGui::Dummy(ImVec2(0, 0));
         }
 
         ImGui::EndChild();

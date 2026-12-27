@@ -37,6 +37,7 @@
 #include "hashpp.h"
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <thread>
 
 extern int TraceBack;
@@ -266,19 +267,42 @@ static bool IsUpdateDeferred() {
     return GameRunning.load() || IsAutoJoinPending() || (CoreGameConnected.load() && !Terminate);
 }
 
+static std::mutex gUpdateMutex;
+static UpdateSnapshot gUpdateSnapshot { UpdateState::Idle, LAUNCHER_RELEASE_TAG, "", "" };
+static nlohmann::json gCachedReleaseJson;
+static std::string gCachedLatestTag;
+static bool gUpdateDownloadActive = false;
+
+static void SetUpdateSnapshot(UpdateState state, const std::string& latestTag = "", const std::string& errorMsg = "") {
+    std::lock_guard lock(gUpdateMutex);
+    gUpdateSnapshot.state = state;
+    gUpdateSnapshot.currentTag = LAUNCHER_RELEASE_TAG;
+    gUpdateSnapshot.latestTag = latestTag;
+    gUpdateSnapshot.errorMsg = errorMsg;
+}
+
+UpdateSnapshot GetUpdateSnapshot() {
+    std::lock_guard lock(gUpdateMutex);
+    return gUpdateSnapshot;
+}
+
 static void CheckPrivateUpdates() {
     if (!AutoUpdate || UpdateRepo.empty() || options.no_update) {
+        SetUpdateSnapshot(UpdateState::Idle);
         return;
     }
+    SetUpdateSnapshot(UpdateState::Checking);
     std::string ApiUrl = "https://api.github.com/repos/" + UpdateRepo + "/releases/latest";
     std::string Body = HTTP::Get(ApiUrl);
     if (Body.empty()) {
         warn("AutoUpdate: failed to reach GitHub releases (" + UpdateRepo + "), continuing offline.");
+        SetUpdateSnapshot(UpdateState::Error, "", "Не удалось проверить обновления на GitHub.");
         return;
     }
     nlohmann::json Release = nlohmann::json::parse(Body, nullptr, false);
     if (Release.is_discarded() || !Release.is_object() || !Release.contains("tag_name") || !Release["tag_name"].is_string()) {
         warn("AutoUpdate: invalid release JSON from " + UpdateRepo + ", skipping.");
+        SetUpdateSnapshot(UpdateState::Error, "", "Некорректный ответ GitHub при проверке обновлений.");
         return;
     }
     std::string LatestTag = Release["tag_name"].get<std::string>();
@@ -303,21 +327,82 @@ static void CheckPrivateUpdates() {
                 vf << EmbeddedTag;
             }
         }
+        {
+            std::lock_guard lock(gUpdateMutex);
+            gCachedReleaseJson = nlohmann::json();
+            gCachedLatestTag.clear();
+        }
+        SetUpdateSnapshot(UpdateState::UpToDate, LatestTag);
         return;
     }
     if (IsSameOrNewerTag(LocalTag, LatestTag)) {
         info("AutoUpdate: up to date (" + LatestTag + ")");
+        {
+            std::lock_guard lock(gUpdateMutex);
+            gCachedReleaseJson = nlohmann::json();
+            gCachedLatestTag.clear();
+        }
+        SetUpdateSnapshot(UpdateState::UpToDate, LatestTag);
         return;
     }
+
+    if (!Release.contains("assets") || !Release["assets"].is_array()) {
+        warn("AutoUpdate: release " + LatestTag + " has no assets.");
+        SetUpdateSnapshot(UpdateState::Error, LatestTag, "В релизе " + LatestTag + " нет файлов обновления.");
+        return;
+    }
+
+    {
+        std::lock_guard lock(gUpdateMutex);
+        gCachedReleaseJson = std::move(Release);
+        gCachedLatestTag = LatestTag;
+        gUpdateSnapshot.state = UpdateState::Available;
+        gUpdateSnapshot.currentTag = EmbeddedTag;
+        gUpdateSnapshot.latestTag = LatestTag;
+        gUpdateSnapshot.errorMsg.clear();
+    }
+    info("AutoUpdate: update available: " + EmbeddedTag + " -> " + LatestTag + " (waiting for user click)");
+}
+
+static void RunPrivateUpdateDownload() {
+    struct DownloadGuard {
+        ~DownloadGuard() {
+            std::lock_guard lock(gUpdateMutex);
+            gUpdateDownloadActive = false;
+        }
+    } guard;
+
+    nlohmann::json Release;
+    std::string LatestTag;
+    {
+        std::lock_guard lock(gUpdateMutex);
+        Release = gCachedReleaseJson;
+        LatestTag = gCachedLatestTag;
+    }
+    if (LatestTag.empty() || !Release.is_object() || !Release.contains("assets") || !Release["assets"].is_array()) {
+        const std::string err = "Нет данных об обновлении. Перезапустите лаунчер для повторной проверки.";
+        warn("AutoUpdate: " + err);
+        SetUpdateSnapshot(UpdateState::Error, LatestTag, err);
+        SetUiStatus(err, true);
+        return;
+    }
+
     if (IsUpdateDeferred()) {
-        info("AutoUpdate: update " + LatestTag + " deferred until next launch (game/connection active).");
+        const std::string msg = "Закройте игру или отключитесь от сервера перед обновлением.";
+        info("AutoUpdate: update " + LatestTag + " deferred until game/connection is closed.");
+        SetUpdateSnapshot(UpdateState::Available, LatestTag);
+        SetUiStatus(msg, true);
         return;
     }
-    info("AutoUpdate: new release found: " + LatestTag + " (embedded: " + EmbeddedTag + ", local: " + (LocalTag.empty() ? "none" : LocalTag) + ")");
+
+    const fs::path CurExe = GetCurExePath();
+    const fs::path BaseDir = GetLauncherDir(CurExe);
+    const fs::path VerFile = BaseDir / "version.txt";
 
     const std::string DownloadingStatus = "Скачивание обновления " + LatestTag + "...";
     bool prevStatusIsErr = false;
     std::string prevStatus = GetUiStatus(prevStatusIsErr);
+    SetUpdateSnapshot(UpdateState::Downloading, LatestTag);
     SetUiStatus(DownloadingStatus);
     auto clearDownloadingStatus = [&]() {
         bool curIsErr = false;
@@ -329,16 +414,16 @@ static void CheckPrivateUpdates() {
             }
         }
     };
-
-    if (!Release.contains("assets") || !Release["assets"].is_array()) {
-        warn("AutoUpdate: release has no assets.");
-        clearDownloadingStatus();
-        return;
-    }
+    auto failUpdate = [&](const std::string& errMsg) {
+        error("AutoUpdate: " + errMsg);
+        SetUpdateSnapshot(UpdateState::Available, LatestTag, errMsg);
+        SetUiStatus(errMsg, true);
+    };
 
     bool updatedExe = false;
     bool anyAssetMatched = false;
     bool allOk = true;
+    std::string firstErr;
     for (const auto& asset : Release["assets"]) {
         if (!asset.is_object() || !asset.contains("name") || !asset.contains("browser_download_url")) {
             continue;
@@ -350,12 +435,14 @@ static void CheckPrivateUpdates() {
             std::string ZipBytes = HTTP::Get(Url, 120);
             if (ZipBytes.size() <= 100 || ZipBytes[0] != 'P' || ZipBytes[1] != 'K') {
                 warn("AutoUpdate: downloaded BeamMP.zip is empty or invalid, skipping.");
+                if (firstErr.empty()) firstErr = "Не удалось скачать BeamMP.zip (пустой или повреждённый файл).";
                 allOk = false;
                 continue;
             }
             if (IsUpdateDeferred()) {
-                info("AutoUpdate: update " + LatestTag + " deferred until next launch before replacing BeamMP.zip.");
-                clearDownloadingStatus();
+                info("AutoUpdate: update " + LatestTag + " deferred before replacing BeamMP.zip.");
+                SetUpdateSnapshot(UpdateState::Available, LatestTag);
+                SetUiStatus("Закройте игру или отключитесь от сервера перед обновлением.", true);
                 return;
             }
             fs::path TmpZip = BaseDir / "BeamMP.zip.new";
@@ -371,6 +458,7 @@ static void CheckPrivateUpdates() {
                 warn("AutoUpdate: failed writing BeamMP.zip.new");
                 std::error_code rmEc;
                 fs::remove(TmpZip, rmEc);
+                if (firstErr.empty()) firstErr = "Не удалось записать BeamMP.zip.new на диск.";
                 allOk = false;
                 continue;
             }
@@ -380,6 +468,7 @@ static void CheckPrivateUpdates() {
                 warn("AutoUpdate: failed to replace BeamMP.zip: " + ec.message());
                 std::error_code rmEc;
                 fs::remove(TmpZip, rmEc);
+                if (firstErr.empty()) firstErr = "Не удалось заменить BeamMP.zip: " + ec.message();
                 allOk = false;
             } else {
                 info("AutoUpdate: updated BeamMP.zip (" + std::to_string(ZipBytes.size()) + " bytes)");
@@ -391,12 +480,14 @@ static void CheckPrivateUpdates() {
             std::string ExeBytes = HTTP::Get(Url, 120);
             if (ExeBytes.size() <= 100000 || ExeBytes[0] != 'M' || ExeBytes[1] != 'Z') {
                 warn("AutoUpdate: downloaded BeamMP-Launcher.exe is empty or invalid PE, skipping.");
+                if (firstErr.empty()) firstErr = "Не удалось скачать BeamMP-Launcher.exe (некорректный файл).";
                 allOk = false;
                 continue;
             }
             if (IsUpdateDeferred()) {
-                info("AutoUpdate: update " + LatestTag + " deferred until next launch before replacing BeamMP-Launcher.exe.");
-                clearDownloadingStatus();
+                info("AutoUpdate: update " + LatestTag + " deferred before replacing BeamMP-Launcher.exe.");
+                SetUpdateSnapshot(UpdateState::Available, LatestTag);
+                SetUiStatus("Закройте игру или отключитесь от сервера перед обновлением.", true);
                 return;
             }
             fs::path NewExe = BaseDir / "new_launcher.exe";
@@ -412,14 +503,16 @@ static void CheckPrivateUpdates() {
                 warn("AutoUpdate: failed writing new_launcher.exe");
                 std::error_code rmEc;
                 fs::remove(NewExe, rmEc);
+                if (firstErr.empty()) firstErr = "Не удалось записать new_launcher.exe на диск.";
                 allOk = false;
                 continue;
             }
             if (IsUpdateDeferred()) {
                 std::error_code rmEc;
                 fs::remove(NewExe, rmEc);
-                info("AutoUpdate: update " + LatestTag + " deferred until next launch before swapping launcher.");
-                clearDownloadingStatus();
+                info("AutoUpdate: update " + LatestTag + " deferred before swapping launcher.");
+                SetUpdateSnapshot(UpdateState::Available, LatestTag);
+                SetUiStatus("Закройте игру или отключитесь от сервера перед обновлением.", true);
                 return;
             }
             std::error_code ec;
@@ -438,12 +531,14 @@ static void CheckPrivateUpdates() {
                     if (rollbackEc) {
                         error("AutoUpdate: rollback failed: " + rollbackEc.message());
                     }
+                    if (firstErr.empty()) firstErr = "Не удалось установить BeamMP-Launcher.exe: " + ec.message();
                     allOk = false;
                 }
             } else {
                 warn("AutoUpdate: could not rename current launcher: " + ec.message());
                 std::error_code rmEc;
                 fs::remove(NewExe, rmEc);
+                if (firstErr.empty()) firstErr = "Не удалось переименовать текущий BeamMP-Launcher.exe: " + ec.message();
                 allOk = false;
             }
         }
@@ -457,20 +552,45 @@ static void CheckPrivateUpdates() {
         }
     } else if (!allOk) {
         warn("AutoUpdate: incomplete update, keeping previous version.txt");
+        failUpdate(firstErr.empty() ? ("Не удалось обновить до " + LatestTag + ".") : firstErr);
+        return;
     } else {
         warn("AutoUpdate: no matching release assets found for " + LatestTag);
+        failUpdate("В релизе " + LatestTag + " не найдены файлы обновления.");
+        return;
     }
 
     if (updatedExe) {
         if (IsUpdateDeferred()) {
-            info("AutoUpdate: update " + LatestTag + " installed; relaunch deferred until next launch (game/connection active).");
+            info("AutoUpdate: update " + LatestTag + " installed; relaunch deferred until next launch.");
+            SetUpdateSnapshot(UpdateState::UpToDate, LatestTag);
             clearDownloadingStatus();
             return;
         }
         URelaunch();
     } else {
+        SetUpdateSnapshot(UpdateState::UpToDate, LatestTag);
         clearDownloadingStatus();
     }
+}
+
+void StartPrivateUpdateDownload() {
+    if (IsUpdateDeferred()) {
+        SetUiStatus("Закройте игру или отключитесь от сервера перед обновлением.", true);
+        return;
+    }
+    {
+        std::lock_guard lock(gUpdateMutex);
+        if (gUpdateDownloadActive || gUpdateSnapshot.state != UpdateState::Available || gCachedLatestTag.empty()) {
+            return;
+        }
+        gUpdateDownloadActive = true;
+        gUpdateSnapshot.state = UpdateState::Downloading;
+        gUpdateSnapshot.errorMsg.clear();
+    }
+    std::thread([]() {
+        RunPrivateUpdateDownload();
+    }).detach();
 }
 
 #ifdef _WIN32
