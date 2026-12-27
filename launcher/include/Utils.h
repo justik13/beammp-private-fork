@@ -5,6 +5,7 @@
 */
 
 #pragma once
+#include <algorithm>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -35,7 +36,12 @@
 #define beammp_fs_char wchar_t
 #define beammp_wide(str) L##str
 #define beammp_stdout std::wcout
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #else
 #define beammp_fs_string std::string
@@ -314,26 +320,39 @@ namespace Utils {
         return buffer;
     }
 
+    inline void RecvExact(SOCKET socket, char* dst, size_t totalBytes, const char* what) {
+        size_t offset = 0;
+        while (offset < totalBytes) {
+            int chunk = static_cast<int>(std::min<size_t>(totalBytes - offset, 1024 * 1024));
+            int n = recv(socket, dst + offset, chunk, 0);
+            if (n < 0) {
+                throw std::runtime_error(std::string("recv() of ") + what + " failed: " + std::to_string(WSAGetLastError()));
+            } else if (n == 0) {
+                throw std::runtime_error("Game disconnected");
+            }
+            offset += static_cast<size_t>(n);
+        }
+    }
+
     inline uint32_t RecvHeader(SOCKET socket) {
         std::array<uint8_t, sizeof(uint32_t)> header_buffer {};
-        auto n = recv(socket, reinterpret_cast<char*>(header_buffer.data()), header_buffer.size(), MSG_WAITALL);
-        if (n < 0) {
-            throw std::runtime_error(std::string("recv() of header failed: ") + std::strerror(errno));
-        } else if (n == 0) {
-            throw std::runtime_error("Game disconnected");
-        }
-        return *reinterpret_cast<uint32_t*>(header_buffer.data());
+        RecvExact(socket, reinterpret_cast<char*>(header_buffer.data()), header_buffer.size(), "header");
+        uint32_t header = 0;
+        std::memcpy(&header, header_buffer.data(), sizeof(header));
+        return header;
     }
 
     /// Throws!!!
     inline void ReceiveFromGame(SOCKET socket, std::vector<char>& out_data) {
+        constexpr uint32_t kMaxGamePacketSize = 100 * 1024 * 1024; // 100 MB
         auto header = RecvHeader(socket);
-        out_data.resize(header);
-        auto n = recv(socket, reinterpret_cast<char*>(out_data.data()), out_data.size(), MSG_WAITALL);
-        if (n < 0) {
-            throw std::runtime_error(std::string("recv() of data failed: ") + std::strerror(errno));
-        } else if (n == 0) {
-            throw std::runtime_error("Game disconnected");
+        if (header > kMaxGamePacketSize) {
+            throw std::runtime_error("Game packet header exceeds 100 MB limit: " + std::to_string(header));
         }
+        out_data.resize(header);
+        if (header == 0) {
+            return;
+        }
+        RecvExact(socket, out_data.data(), out_data.size(), "data");
     }
 };
