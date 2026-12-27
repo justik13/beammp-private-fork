@@ -22,6 +22,9 @@
 #endif
 #if defined(_WIN32)
 #include "Utils.h"
+#include <cstdio>
+#include <fcntl.h>
+#include <io.h>
 #include <shellapi.h>
 #elif defined(__linux__)
 #include <unistd.h>
