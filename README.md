@@ -1,13 +1,13 @@
 # BeamMP Private Fork
 
-Независимый приватный форк **BeamMP** (`server/`, `launcher/`, `client/`) под небольшой сервер на **Ubuntu 24.04 x86_64** (до 5 человек) и клиентов на **Windows x64**. Лицензия: **AGPL-3.0** (см. [LICENSE](LICENSE)).
+Независимый приватный форк **BeamMP** (`server/`, `launcher/`, `client/`) под сервер на **Ubuntu 24.04 x86_64** или **Windows x64** (до 5 человек; удобно и для локального теста / Radmin VPN) и клиентов на **Windows x64**. Лицензия: **AGPL-3.0** (см. [LICENSE](LICENSE)).
 
 ## Что изменено относительно официального BeamMP
 
 - **Полная независимость от бэкенда BeamMP:**
   - `server/`: убраны обязательный `AuthKey`, heartbeat и запросы к `backend.beammp.com` / `auth.beammp.com` (`/pkToUser`). Вместо них — простой вход по нику (валидация длины и спецсимволов) + опциональный `Password` в `ServerConfig.toml`.
   - `launcher/`: минимальный **GUI-лаунчер на Dear ImGui + DirectX 11** (`BeamMP-Launcher.exe`, без консоли; `--console` для отладки):
-    - вкладка **«Подключение»** — Direct Connect (`IP`, `Порт`, `Пароль`) + **«Избранное»** (закладки, сохраняются в `Launcher.cfg`);
+    - вкладка **«Подключение»** — Direct Connect (`IP`, `Порт`, `Пароль`, вставка `IP:Порт` прямо в поле `IP`) + **«Избранное»** (закладки, сохраняются в `Launcher.cfg`);
     - вкладка **«Настройки»** — `Никнейм` (валидация `1–32` без `:,;`), `Папка модов` (диалог выбора и открытие в Проводнике), галочка `Автообновление`, сохранение `Launcher.cfg` и открытие `Launcher.log`;
     - при клике **«Подключиться»** открывается стандартное стартовое меню `BeamNG.drive.exe` (выбор DX11/DX12/Vulkan как обычно), после чего лаунчер шлёт пакет автоподключения `'J'` и игра сама заходит на сервер; закрытие игры не закрывает лаунчер.
   - Убраны логин через `auth.beammp.com`, `CheckLocalKey()`, старое автообновление, `CheckName()` (переименование exe) и `CheckThumbprint()`. Локальный `BeamMP.zip` рядом с лаунчером автоматически копируется в `mods/multiplayer/BeamMP.zip` (с проверкой SHA-256). Убран `abort()` при пакете `Zp > 500` байт (теперь только предупреждение при `> 1400` байт).
@@ -26,7 +26,7 @@
 - **Этап 3 — задел под трафик и автообновление:**
   - **Unreliable UDP-события для Lua-плагинов:** `TriggerServerEventUnreliable(name, data)` (клиент) и `MP.TriggerClientEventUnreliable(playerId, name, data)` (сервер) — до `1200` байт летят по UDP (буфер приёма на сервере расширен до `2048` байт), крупнее автоматически падают на TCP.
   - **Метаданные сущности:** `MP.SetVehicleMeta(pid, vid, "player"|"traffic"|"prop", ownerId, generation)` и `MP.GetVehicleMeta(pid, vid)`.
-  - **Автообновление с GitHub Releases:** опциональные поля `"AutoUpdate"` (`false` по умолчанию в коде, `true` в шаблоне `templates/Launcher.example.cfg`) и `"UpdateRepo"` (`"justik13/beammp-private-fork"`) в `Launcher.cfg` + job `release` в CI по тегам `v*`. Проверяет HTTP `2xx`, сигнатуры `PK`/`MZ`, делает откат при ошибке переименования и пишет `version.txt` только при полном успехе.
+  - **Автообновление с GitHub Releases (`v0.3.0`):** опциональные поля `"AutoUpdate"` (`false` по умолчанию в коде, `true` в шаблоне `templates/Launcher.example.cfg`) и `"UpdateRepo"` (`"justik13/beammp-private-fork"`) в `Launcher.cfg` + job `release` в CI по тегам `v*`. CI вшивает `LAUNCHER_RELEASE_TAG` прямо в `BeamMP-Launcher.exe`, поэтому лаунчер не перекачивает сам себя после обновления и откладывает замену файлов, пока игра запущена или идёт подключение. Проверяет HTTP `2xx`, сигнатуры `PK`/`MZ`, делает откат при ошибке переименования и пишет `version.txt` только при полном успехе.
   - Локальный HTTP-прокси в `launcher/src/Network/Http.cpp` полностью отвязан от `backend.beammp.com` / `forum.beammp.com`; удалены неиспользуемые `CheckName`, `CheckThumbprint`, `VerifySignature`, старый `CheckForUpdates`.
 
 ## Структура репозитория
@@ -34,15 +34,17 @@
 - `server/` — форк `BeamMP-Server` (C++20 + Lua 5.3.5) с подмодулями `deps/commandline`, `deps/toml11`
 - `launcher/` — форк `BeamMP-Launcher` (C++20, Windows)
 - `client/` — форк клиентского Lua-мода `BeamMP`
-- `templates/` — готовые примеры `ServerConfig.example.toml` и `Launcher.example.cfg`
+- `templates/` — готовые шаблоны `ServerConfig.example.toml`, `Launcher.example.cfg`, `beammp.service` (systemd) и `README-FRIENDS.txt` (памятка для друзей)
 - `tools/gen_manifest.py` — генератор `mods.json` с SHA-256 для VPS
 - `tools/pack_client.py` — сборщик `dist/BeamMP.zip`
 - `.github/workflows/build.yml` — сборка Linux-сервера, Windows-лаунчера и `BeamMP.zip` в GitHub Actions
 
 ## Готовые сборки (GitHub Releases)
 
-Актуальные бинарники (`BeamMP-Server-ubuntu24.04-x86_64`, `BeamMP-Launcher.exe`, `BeamMP.zip`, `gen_manifest.py`) публикуются в разделе **Releases** репозитория:
+Актуальные бинарники (`BeamMP-Server-ubuntu24.04-x86_64`, `BeamMP-Server-win64.exe`, `BeamMP-Launcher.exe`, `BeamMP.zip`, `gen_manifest.py`) публикуются в разделе **Releases** репозитория:
 https://github.com/justik13/beammp-private-fork/releases
+
+Для теста на Windows / Radmin VPN достаточно скачать `BeamMP-Server-win64.exe`, положить рядом `ServerConfig.toml` и запустить (порт `30814` TCP+UDP).
 
 ## Запуск сервера на VPS (Ubuntu 24.04 x86_64)
 
@@ -66,7 +68,7 @@ Map = "/levels/whsd/info.json"
 ResourceFolder = "Resources"
 ```
 
-Не забудьте открыть порт **`30814` TCP и UDP** в фаерволе (`ufw allow 30814/tcp && ufw allow 30814/udp`).
+Не забудьте открыть порт **`30814` TCP и UDP** в фаерволе (`ufw allow 30814/tcp && ufw allow 30814/udp`). Для автозапуска как службы используйте готовый юнит [templates/beammp.service](templates/beammp.service) (рассчитан на `/opt/beammp`, команды установки — в комментариях файла).
 
 ## Генерация манифеста модов (`0 МБ` на VPS)
 
@@ -86,6 +88,7 @@ BeamMP-Private/
 ├── BeamMP-Launcher.exe   (артефакт build-launcher-windows)
 ├── BeamMP.zip            (артефакт pack-client)
 ├── Launcher.cfg
+├── README-FRIENDS.txt    (шаблон templates/README-FRIENDS.txt)
 └── Resources/            (сюда друзья закидывают полученные от вас .zip моды)
 ```
 
@@ -108,10 +111,12 @@ BeamMP-Private/
 
 ## Сборка
 
-На этом ПК нет локального C++-тулчейна (`cmake`/MSVC/`vcpkg`), поэтому сборка настроена в GitHub Actions (`.github/workflows/build.yml`):
+На этом ПК нет локального C++-тулчейна (`cmake`/MSVC/`vcpkg`), поэтому сборка настроена в GitHub Actions (`.github/workflows/build.yml`) с кэшированием бинарных архивов `vcpkg` через `actions/cache@v4`:
 - `build-server-ubuntu24`: собирает `BeamMP-Server` под Ubuntu 24.04 и прогоняет `BeamMP-Server-tests`
-- `build-launcher-windows`: собирает статический `BeamMP-Launcher.exe`
+- `build-server-windows`: собирает статический `BeamMP-Server-win64.exe` и прогоняет `BeamMP-Server-tests.exe`
+- `build-launcher-windows`: собирает статический `BeamMP-Launcher.exe` со встроенным `LAUNCHER_RELEASE_TAG`
 - `pack-client`: пакует `dist/BeamMP.zip`
+- `release`: по тегам `v*` публикует все 5 файлов в GitHub Releases
 
 Локально:
 ```bash

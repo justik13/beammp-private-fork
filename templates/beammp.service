@@ -1,0 +1,32 @@
+# systemd unit for BeamMP Private Fork Server (Ubuntu 24.04 VPS)
+#
+# Install:
+#   sudo adduser --system --group --home /opt/beammp beammp
+#   sudo mkdir -p /opt/beammp/Resources/Client /opt/beammp/Resources/Server
+#   sudo cp BeamMP-Server /opt/beammp/ && sudo chmod +x /opt/beammp/BeamMP-Server
+#   sudo cp ServerConfig.example.toml /opt/beammp/ServerConfig.toml
+#   sudo chown -R beammp:beammp /opt/beammp
+#   sudo cp beammp.service /etc/systemd/system/beammp.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now beammp
+#
+# Logs:
+#   journalctl -u beammp -f
+
+[Unit]
+Description=BeamMP Private Fork Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Create the user with `sudo adduser --system --group --home /opt/beammp beammp`,
+# or replace with `root` if you prefer running as root (not recommended).
+User=beammp
+WorkingDirectory=/opt/beammp
+ExecStart=/opt/beammp/BeamMP-Server
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
