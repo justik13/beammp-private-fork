@@ -30,6 +30,7 @@
 #include <charconv>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <string_view>
 #include <thread>
 #include <mutex>
 #include "Options.h"
@@ -38,18 +39,46 @@
 
 extern int TraceBack;
 std::set<std::string>* ConfList = nullptr;
-bool TCPTerminate = true;
-bool Terminate = true;
+std::atomic<bool> TCPTerminate { true };
+std::atomic<bool> Terminate { true };
 bool LoginAuth = false;
-std::string Username = "";
+static std::mutex gUsernameMutex;
+static std::string gUsername = "";
 std::string UserRole = "";
 int UserID = -1;
-std::string MStatus;
-bool ModLoaded;
-int ping = -1;
-SOCKET CoreSocket = -1;
-signed char confirmed = -1;
+static std::mutex gMStatusMutex;
+static std::string gMStatus;
+std::atomic<bool> ModLoaded { false };
+std::atomic<int> ping { -1 };
+std::mutex sendMutex;
+static SOCKET CoreSocket = INVALID_SOCKET;
+std::atomic<signed char> confirmed { -1 };
 std::atomic<bool> CoreGameConnected { false };
+
+std::string GetUsername() {
+    std::lock_guard lock(gUsernameMutex);
+    return gUsername;
+}
+
+void SetUsername(const std::string& val) {
+    std::lock_guard lock(gUsernameMutex);
+    gUsername = val;
+}
+
+std::string GetMStatus() {
+    std::lock_guard lock(gMStatusMutex);
+    return gMStatus;
+}
+
+void SetMStatus(const std::string& val) {
+    std::lock_guard lock(gMStatusMutex);
+    gMStatus = val;
+}
+
+static bool IsCoreSocketOpen() {
+    std::lock_guard lock(sendMutex);
+    return CoreSocket != INVALID_SOCKET;
+}
 
 static std::mutex gUlStatusMutex;
 static std::string gUlStatus = "Ulstart";
@@ -78,6 +107,19 @@ struct PendingAutoJoinState {
     std::string password;
 };
 static PendingAutoJoinState gAutoJoin;
+
+static bool ParsePortString(std::string_view portStr, int& portOut) {
+    if (portStr.empty()) {
+        return false;
+    }
+    int val = 0;
+    auto [ptr, ec] = std::from_chars(portStr.data(), portStr.data() + portStr.size(), val);
+    if (ec != std::errc {} || ptr != portStr.data() + portStr.size() || val < 1 || val > 65535) {
+        return false;
+    }
+    portOut = val;
+    return true;
+}
 
 static bool ProbeServerReachable(const std::string& host, int port, std::string& errOut, int timeoutMs = 2500) {
 #if defined(_WIN32)
@@ -270,8 +312,8 @@ void RequestAutoJoin(const std::string& ip, int port, const std::string& passwor
             return;
         }
 
-        ServerPassword = password;
-        if (CoreGameConnected.load() && CoreSocket != -1) {
+        SetServerPassword(password);
+        if (CoreGameConnected.load() && IsCoreSocketOpen()) {
             gProbingServer = false;
             nlohmann::json j = { { "ip", ip }, { "port", port } };
             SetUiStatus("Подключение к " + ip + ":" + std::to_string(port) + "...");
@@ -296,7 +338,20 @@ void RequestAutoJoin(const std::string& ip, int port, const std::string& passwor
                 SetUiStatus("Не найдена папка игры BeamNG.drive", true);
                 return;
             }
-            PreGame(gameDir);
+            if (gJoinGen.load() != myGen) {
+                return;
+            }
+            try {
+                PreGame(gameDir);
+            } catch (const std::exception& e) {
+                error("PreGame failed: " + std::string(e.what()));
+                CancelAutoJoin();
+                SetUiStatus("Ошибка подготовки модов: " + std::string(e.what()), true);
+                return;
+            }
+            if (gJoinGen.load() != myGen) {
+                return;
+            }
             InitGame(gameDir);
         }
     }).detach();
@@ -310,57 +365,87 @@ void CancelAutoJoin() {
         gAutoJoin.pending = false;
     }
     NetReset();
-    Terminate = true;
-    TCPTerminate = true;
-    ping = -1;
+    Terminate.store(true);
+    TCPTerminate.store(true);
+    ping.store(-1);
     SetUiStatus("Отключено");
 }
 
 bool SecurityWarning() {
-    confirmed = -1;
+    confirmed.store(-1);
     CoreSend("WMODS_FOUND");
 
-    while (confirmed == -1)
+    while (confirmed.load() == -1 && !Terminate.load() && CoreGameConnected.load())
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
-    if (confirmed == 1)
+    if (confirmed.load() == 1)
         return true;
 
     NetReset();
-    Terminate = true;
-    TCPTerminate = true;
-    ping = -1;
+    Terminate.store(true);
+    TCPTerminate.store(true);
+    ping.store(-1);
 
     return false;
 }
 
 void StartSync(const std::string& Data) {
-    std::string IP = GetAddr(Data.substr(1, Data.find(':') - 1));
-    if (IP.find('.') == -1) {
+    size_t colonPos = Data.find(':');
+    if (colonPos == std::string::npos || colonPos <= 1) {
+        SetUlStatus("UlConnection Failed! (Invalid address)");
+        Terminate.store(true);
+        CoreSend("L");
+        return;
+    }
+    int port = 0;
+    if (!ParsePortString(std::string_view(Data).substr(colonPos + 1), port)) {
+        SetUlStatus("UlConnection Failed! (Invalid port)");
+        Terminate.store(true);
+        CoreSend("L");
+        return;
+    }
+    std::string IP = GetAddr(Data.substr(1, colonPos - 1));
+    if (IP.find('.') == std::string::npos) {
         if (IP == "DNS")
             SetUlStatus("UlConnection Failed! (DNS Lookup Failed)");
         else
             SetUlStatus("UlConnection Failed! (WSA failed to start)");
-        Terminate = true;
+        Terminate.store(true);
         CoreSend("L");
         return;
     }
     CheckLocalKey();
     SetUlStatus("UlLoading...");
-    TCPTerminate = false;
-    Terminate = false;
-    ConfList->clear();
-    ping = -1;
-    std::thread GS(TCPGameServer, IP, std::stoi(Data.substr(Data.find(':') + 1)));
+    TCPTerminate.store(false);
+    Terminate.store(false);
+    if (ConfList != nullptr) {
+        ConfList->clear();
+    }
+    ping.store(-1);
+    std::thread GS(TCPGameServer, IP, port);
     GS.detach();
     info("Connecting to server");
 }
 
 void GetServerInfo(std::string Data) {
-    debug("Fetching server info of " + Data.substr(1));
+    debug("Fetching server info of " + (Data.size() > 1 ? Data.substr(1) : std::string()));
 
-    std::string IP = GetAddr(Data.substr(1, Data.find(':') - 1));
-    if (IP.find('.') == -1) {
+    size_t colonPos = Data.find(':');
+    if (colonPos == std::string::npos || colonPos <= 1) {
+        warn("Invalid server address in GetServerInfo: " + Data);
+        CoreSend("I" + Data + ";");
+        return;
+    }
+
+    int port = 0;
+    if (!ParsePortString(std::string_view(Data).substr(colonPos + 1), port)) {
+        debug("Invalid port number in GetServerInfo: " + Data);
+        CoreSend("I" + Data + ";");
+        return;
+    }
+
+    std::string IP = GetAddr(Data.substr(1, colonPos - 1));
+    if (IP.find('.') == std::string::npos) {
         if (IP == "DNS")
             warn("Connection Failed! (DNS Lookup Failed) for " + Data);
         else
@@ -370,113 +455,160 @@ void GetServerInfo(std::string Data) {
     }
 
     SOCKET ISock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    SOCKADDR_IN ServerAddr;
-    if (ISock < 1) {
+    if (ISock == INVALID_SOCKET) {
         debug("Socket creation failed with error: " + std::to_string(WSAGetLastError()));
-        KillSocket(ISock);
         CoreSend("I" + Data + ";");
         return;
     }
+    struct SockGuard {
+        SOCKET fd;
+        ~SockGuard() { KillSocket(fd); }
+    } sockGuard { ISock };
+
+    SOCKADDR_IN ServerAddr {};
     ServerAddr.sin_family = AF_INET;
-
-    int port = std::stoi(Data.substr(Data.find(':') + 1));
-
-    if (port < 1 || port > 65535) {
-        debug("Invalid port number: " + std::to_string(port));
-        KillSocket(ISock);
+    ServerAddr.sin_port = htons(static_cast<uint16_t>(port));
+    if (inet_pton(AF_INET, IP.c_str(), &ServerAddr.sin_addr) != 1) {
+        debug("inet_pton failed for: " + IP);
         CoreSend("I" + Data + ";");
         return;
     }
 
-    ServerAddr.sin_port = htons(port);
-    inet_pton(AF_INET, IP.c_str(), &ServerAddr.sin_addr);
-    if (connect(ISock, (SOCKADDR*)&ServerAddr, sizeof(ServerAddr)) != 0) {
+#if defined(_WIN32)
+    u_long nonBlocking = 1;
+    ioctlsocket(ISock, FIONBIO, &nonBlocking);
+    int connRc = connect(ISock, reinterpret_cast<SOCKADDR*>(&ServerAddr), sizeof(ServerAddr));
+    if (connRc == SOCKET_ERROR) {
+        if (WSAGetLastError() != WSAEWOULDBLOCK) {
+            debug("Connection to server failed with error: " + std::to_string(WSAGetLastError()));
+            CoreSend("I" + Data + ";");
+            return;
+        }
+        fd_set wfds, efds;
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        FD_SET(ISock, &wfds);
+        FD_SET(ISock, &efds);
+        timeval tv { 3, 0 };
+        int sel = select(0, nullptr, &wfds, &efds, &tv);
+        if (sel <= 0 || FD_ISSET(ISock, &efds)) {
+            debug("Connection to server timed out");
+            CoreSend("I" + Data + ";");
+            return;
+        }
+        int soErr = 0;
+        int soLen = sizeof(soErr);
+        if (getsockopt(ISock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen) != 0 || soErr != 0) {
+            debug("Connection to server failed after select: " + std::to_string(soErr));
+            CoreSend("I" + Data + ";");
+            return;
+        }
+    }
+    nonBlocking = 0;
+    ioctlsocket(ISock, FIONBIO, &nonBlocking);
+    DWORD rwTimeout = 3000;
+    setsockopt(ISock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rwTimeout), sizeof(rwTimeout));
+    setsockopt(ISock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&rwTimeout), sizeof(rwTimeout));
+#else
+    timeval tv { 3, 0 };
+    setsockopt(ISock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(ISock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(ISock, reinterpret_cast<SOCKADDR*>(&ServerAddr), sizeof(ServerAddr)) != 0) {
         debug("Connection to server failed with error: " + std::to_string(WSAGetLastError()));
-        KillSocket(ISock);
         CoreSend("I" + Data + ";");
         return;
     }
+#endif
 
     char Code[1] = { 'I' };
     if (send(ISock, Code, 1, 0) != 1) {
         debug("Sending data to server failed with error: " + std::to_string(WSAGetLastError()));
-        KillSocket(ISock);
         CoreSend("I" + Data + ";");
         return;
     }
 
     const std::string buffer = ([&]() -> std::string {
-        int32_t Header;
+        int32_t Header = 0;
         std::vector<char> data(sizeof(Header));
         int Temp = RecvWaitAll(ISock, data.data(), sizeof(Header));
 
-        auto checkBytes = ([&](const int32_t bytes, const int32_t expected = -1) -> bool {
-            if (bytes == 0) {
-                return false;
-            } else if (bytes < 0) {
+        auto checkBytes = [&](const int32_t bytes, const int32_t expected = -1) -> bool {
+            if (bytes <= 0) {
                 return false;
             }
             if (expected != -1 && bytes != expected) {
                 return false;
             }
             return true;
-        });
+        };
 
         if (!checkBytes(Temp, sizeof(Header))) {
             return "";
         }
-        memcpy(&Header, data.data(), sizeof(Header));
+        std::memcpy(&Header, data.data(), sizeof(Header));
+        constexpr int32_t kMaxServerInfoBytes = 1024 * 1024;
+        if (Header <= 0 || Header > kMaxServerInfoBytes) {
+            warn("Invalid server info header size: " + std::to_string(Header));
+            return "";
+        }
 
-        data.resize(Header, 0);
+        data.resize(static_cast<size_t>(Header), 0);
         Temp = RecvWaitAll(ISock, data.data(), Header);
         if (!checkBytes(Temp, Header)) {
             return "";
         }
-        return std::string(data.data(), Header);
+        return std::string(data.data(), static_cast<size_t>(Header));
     })();
 
     if (!buffer.empty()) {
         debug("Server Info: " + buffer);
-
         CoreSend("I" + Data + ";" + buffer);
     } else {
         debug("Receiving data from server failed with error: " + std::to_string(WSAGetLastError()));
         debug("Failed to receive server info from " + Data);
         CoreSend("I" + Data + ";");
     }
-
-    KillSocket(ISock);
 }
-std::mutex sendMutex;
 
 void CoreSend(std::string data) {
     std::lock_guard lock(sendMutex);
-    
-    if (CoreSocket != -1) {
+
+    if (CoreSocket != INVALID_SOCKET) {
         auto ToSend = Utils::PrependHeader(data);
-        int res = send(CoreSocket, ToSend.data(), ToSend.size(), 0);
-        if (res < 0) {
+        if (!Utils::SendExact(CoreSocket, ToSend.data(), ToSend.size())) {
             debug("(Core) send failed with error: " + std::to_string(WSAGetLastError()));
         }
     }
 }
 
 bool IsAllowedLink(const std::string& Link) {
-    std::regex link_pattern(R"(https:\/\/(?:\w+)?(?:\.)?(?:beammp\.com|beammp\.gg|github\.com\/BeamMP\/|discord\.gg|patreon\.com\/BeamMP))");
-    std::smatch link_match;
-    return std::regex_search(Link, link_match, link_pattern) && link_match.position() == 0;
+    const std::string scheme = "https://";
+    if (Link.rfind(scheme, 0) != 0) {
+        return false;
+    }
+    size_t authStart = scheme.size();
+    size_t authEnd = Link.find_first_of("/?#", authStart);
+    std::string_view authority = (authEnd == std::string::npos)
+        ? std::string_view(Link).substr(authStart)
+        : std::string_view(Link).substr(authStart, authEnd - authStart);
+    if (authority.empty() || authority.find('@') != std::string_view::npos) {
+        return false;
+    }
+    static const std::regex link_pattern(R"(^https:\/\/(?:[A-Za-z0-9-]+\.)?(?:beammp\.com|beammp\.gg|discord\.gg)(?:[/?#]|$)|^https:\/\/github\.com\/BeamMP\/|^https:\/\/patreon\.com\/BeamMP(?:[/?#]|$))");
+    return std::regex_search(Link, link_pattern);
 }
 
 std::vector<std::future<void>> futures;
 
 void Parse(std::string Data, SOCKET CSocket) {
+    (void)CSocket;
     std::erase_if(futures, [](const std::future<void>& f) {
-        if (f.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            return true;
-        }
-        return false;
+        return f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
     });
 
+    if (Data.empty()) {
+        return;
+    }
 
     char Code = Data.at(0), SubCode = 0;
     if (Data.length() > 1)
@@ -487,8 +619,8 @@ void Parse(std::string Data, SOCKET CSocket) {
         break;
     case 'B': {
             NetReset();
-            Terminate = true;
-            TCPTerminate = true;
+            Terminate.store(true);
+            TCPTerminate.store(true);
             Data.clear();
             // Private fork: do not fetch public server list from backend.beammp.com.
             CoreSend("B[]");
@@ -504,12 +636,10 @@ void Parse(std::string Data, SOCKET CSocket) {
             if (char* browser = getenv("BROWSER"); browser != nullptr && !std::string_view(browser).empty()) {
                 pid_t pid;
                 auto arg = Data.substr(1);
-                char* argv[] = { browser, arg.data() };
+                char* argv[] = { browser, arg.data(), nullptr };
                 auto status = posix_spawn(&pid, browser, nullptr, nullptr, argv, environ);
                 if (status == 0) {
                     debug("Browser PID: " + std::to_string(pid));
-                    // we don't wait for it to exit, because we just don't care.
-                    // typically, you'd waitpid() here.
                 } else {
                     error("Failed to open the following link in the browser (error follows below): " + arg);
                     error(std::string("posix_spawn: ") + strerror(status));
@@ -518,7 +648,7 @@ void Parse(std::string Data, SOCKET CSocket) {
                 error("Failed to open the following link in the browser because the $BROWSER environment variable is not set: " + Data.substr(1));
             }
 #elif defined(WIN32)
-            ShellExecuteA(nullptr, "open", Data.substr(1).c_str(), nullptr, nullptr, SW_SHOW); /// TODO: Look at when working on linux port
+            ShellExecuteA(nullptr, "open", Data.substr(1).c_str(), nullptr, nullptr, SW_SHOW);
 #endif
 
             info("Opening Link \"" + Data.substr(1) + "\"");
@@ -532,44 +662,41 @@ void Parse(std::string Data, SOCKET CSocket) {
         if (SubCode == 'l')
             Data = GetUlStatus();
         if (SubCode == 'p') {
-            if (ping > 800) {
+            int p = ping.load();
+            if (p > 800) {
                 Data = "Up-2";
             } else
-                Data = "Up" + std::to_string(ping);
+                Data = "Up" + std::to_string(p);
         }
         if (!SubCode) {
-            std::string Ping;
-            if (ping > 800)
-                Ping = "-2";
-            else
-                Ping = std::to_string(ping);
-            Data = "Up" + Ping;
+            int p = ping.load();
+            Data = "Up" + (p > 800 ? std::string("-2") : std::to_string(p));
         }
         break;
     case 'M':
-        Data = MStatus;
+        Data = GetMStatus();
         break;
     case 'Q':
         if (SubCode == 'S') {
             NetReset();
-            Terminate = true;
-            TCPTerminate = true;
-            ping = -1;
+            Terminate.store(true);
+            TCPTerminate.store(true);
+            ping.store(-1);
         }
         if (SubCode == 'G') {
             debug("Closing via 'G' packet");
             NetReset();
-            Terminate = true;
-            TCPTerminate = true;
-            ping = -1;
+            Terminate.store(true);
+            TCPTerminate.store(true);
+            ping.store(-1);
             SetUiStatus("Игра закрыта");
         }
         Data.clear();
         break;
     case 'R': // will send mod name
-        if (ConfList->find(Data) == ConfList->end()) {
+        if (ConfList != nullptr && ConfList->find(Data) == ConfList->end()) {
             ConfList->insert(Data);
-            ModLoaded = true;
+            ModLoaded.store(true);
         }
         Data.clear();
         break;
@@ -578,11 +705,12 @@ void Parse(std::string Data, SOCKET CSocket) {
         break;
     case 'N':
         if (SubCode == 'c') {
+            const std::string uname = GetUsername();
             nlohmann::json Auth = {
                 { "Auth", LoginAuth ? 1 : 0 },
             };
-            if (!Username.empty()) {
-                Auth["username"] = Username;
+            if (!uname.empty()) {
+                Auth["username"] = uname;
             }
             if (!UserRole.empty()) {
                 Auth["role"] = UserRole;
@@ -601,7 +729,7 @@ void Parse(std::string Data, SOCKET CSocket) {
                 if (gAutoJoin.pending) {
                     joinIp = gAutoJoin.ip;
                     joinPort = gAutoJoin.port;
-                    ServerPassword = gAutoJoin.password;
+                    SetServerPassword(gAutoJoin.password);
                     gAutoJoin.pending = false;
                     doJoin = true;
                 }
@@ -620,37 +748,35 @@ void Parse(std::string Data, SOCKET CSocket) {
         break;
     case 'W':
         if (SubCode == 'Y') {
-            confirmed = 1;
+            confirmed.store(1);
         } else if (SubCode == 'N') {
-            confirmed = 0;
+            confirmed.store(0);
         }
 
         Data.clear();
         break;
     case 'I': {
-        auto future = std::async(std::launch::async, [data = std::move(Data)]() {
+        futures.push_back(std::async(std::launch::async, [data = std::move(Data)]() {
             GetServerInfo(data);
-        });
+        }));
+        Data.clear();
         break;
     }
     default:
         Data.clear();
         break;
     }
-    if (!Data.empty() && CSocket != -1) {
-        auto ToSend = Utils::PrependHeader(Data);
-        int res = send(CSocket, ToSend.data(), ToSend.size(), 0);
-        if (res < 0) {
-            debug("(Core) send failed with error: " + std::to_string(WSAGetLastError()));
-        }
+    if (!Data.empty()) {
+        CoreSend(std::move(Data));
     }
 }
 void GameHandler(SOCKET Client) {
-    CoreSocket = Client;
-    CoreGameConnected = true;
+    {
+        std::lock_guard lock(sendMutex);
+        CoreSocket = Client;
+    }
+    CoreGameConnected.store(true);
     std::vector<char> data{};
-    int Temp;
-    char Header[10] = { 0 };
     do {
         try {
             Utils::ReceiveFromGame(Client, data);
@@ -661,14 +787,17 @@ void GameHandler(SOCKET Client) {
         }
     } while (true);
     debug("(Core) Connection closing");
-    CoreGameConnected = false;
-    CoreSocket = -1;
+    CoreGameConnected.store(false);
+    {
+        std::lock_guard lock(sendMutex);
+        CoreSocket = INVALID_SOCKET;
+    }
     NetReset();
     KillSocket(Client);
     SetUiStatus("Игра отключилась");
 }
 void localRes() {
-    MStatus = " ";
+    SetMStatus(" ");
     SetUlStatus("Ulstart");
     if (ConfList != nullptr) {
         ConfList->clear();
@@ -679,13 +808,14 @@ void localRes() {
 }
 void CoreMain() {
     debug("Core Network on start! port: " + std::to_string(options.port));
-    SOCKET LSocket, CSocket;
+    SOCKET LSocket = INVALID_SOCKET;
+    SOCKET CSocket = INVALID_SOCKET;
     struct addrinfo* res = nullptr;
     struct addrinfo hints { };
     int iRes;
 #ifdef _WIN32
     WSADATA wsaData;
-    iRes = WSAStartup(514, &wsaData); // 2.2
+    iRes = WSAStartup(MAKEWORD(2, 2), &wsaData);
     if (iRes)
         debug("WSAStartup failed with error: " + std::to_string(iRes));
 #endif
@@ -695,24 +825,23 @@ void CoreMain() {
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
-    hints.ai_flags = AI_PASSIVE;
     iRes = getaddrinfo("127.0.0.1", std::to_string(options.port).c_str(), &hints, &res);
-    if (iRes) {
+    if (iRes || res == nullptr) {
         debug("(Core) addr info failed with error: " + std::to_string(iRes));
         WSACleanup();
         return;
     }
     LSocket = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (LSocket == -1) {
+    if (LSocket == INVALID_SOCKET) {
         debug("(Core) socket failed with error: " + std::to_string(WSAGetLastError()));
         freeaddrinfo(res);
         WSACleanup();
         return;
     }
     iRes = bind(LSocket, res->ai_addr, int(res->ai_addrlen));
+    freeaddrinfo(res);
     if (iRes == SOCKET_ERROR) {
         error("(Core) bind failed with error: " + std::to_string(WSAGetLastError()));
-        freeaddrinfo(res);
         KillSocket(LSocket);
         WSACleanup();
         return;
@@ -720,14 +849,13 @@ void CoreMain() {
     iRes = listen(LSocket, SOMAXCONN);
     if (iRes == SOCKET_ERROR) {
         debug("(Core) listen failed with error: " + std::to_string(WSAGetLastError()));
-        freeaddrinfo(res);
         KillSocket(LSocket);
         WSACleanup();
         return;
     }
-    do {
+    while (true) {
         CSocket = accept(LSocket, nullptr, nullptr);
-        if (CSocket == -1) {
+        if (CSocket == INVALID_SOCKET) {
             error("(Core) accept failed with error: " + std::to_string(WSAGetLastError()));
             continue;
         }
@@ -735,7 +863,7 @@ void CoreMain() {
         info("Game Connected!");
         GameHandler(CSocket);
         warn("Game Reconnecting...");
-    } while (CSocket);
+    }
     KillSocket(LSocket);
     WSACleanup();
 }

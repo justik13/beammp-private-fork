@@ -6,10 +6,10 @@
 
 #include "zip_file.h"
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <cstring>
-#include <httplib.h>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <string_view>
@@ -18,9 +18,11 @@
 #include "ReleaseTag.h"
 #endif
 #ifndef LAUNCHER_RELEASE_TAG
-#define LAUNCHER_RELEASE_TAG "v1.0.3"
+#define LAUNCHER_RELEASE_TAG "v1.1.0"
 #endif
 #if defined(_WIN32)
+#include "Utils.h"
+#include <shellapi.h>
 #elif defined(__linux__)
 #include <unistd.h>
 #elif defined(__APPLE__)
@@ -44,46 +46,6 @@ extern int TraceBack;
 
 namespace fs = std::filesystem;
 
-struct Version {
-    uint8_t major;
-    uint8_t minor;
-    uint8_t patch;
-    Version(uint8_t major, uint8_t minor, uint8_t patch);
-    Version(const std::array<uint8_t, 3>& v);
-};
-
-std::array<uint8_t, 3> VersionStrToInts(const std::string& str) {
-    std::array<uint8_t, 3> Version;
-    std::stringstream ss(str);
-    for (uint8_t& i : Version) {
-        std::string Part;
-        std::getline(ss, Part, '.');
-        std::from_chars(&*Part.begin(), &*Part.begin() + Part.size(), i);
-    }
-    return Version;
-}
-
-bool IsOutdated(const Version& Current, const Version& Newest) {
-    if (Newest.major > Current.major) {
-        return true;
-    } else if (Newest.major == Current.major && Newest.minor > Current.minor) {
-        return true;
-    } else if (Newest.major == Current.major && Newest.minor == Current.minor && Newest.patch > Current.patch) {
-        return true;
-    } else {
-        return false;
-    }
-}
-
-Version::Version(uint8_t major, uint8_t minor, uint8_t patch)
-    : major(major)
-    , minor(minor)
-    , patch(patch) { }
-
-Version::Version(const std::array<uint8_t, 3>& v)
-    : Version(v[0], v[1], v[2]) {
-}
-
 beammp_fs_string GetEN() {
 #if defined(_WIN32)
     return L"BeamMP-Launcher.exe";
@@ -99,106 +61,83 @@ std::string GetPatch() {
     return ".1";
 }
 
+#if defined(_WIN32)
+static std::wstring GetModuleExePathW() {
+    std::wstring buf(MAX_PATH, L'\0');
+    for (size_t attempt = 0; attempt < 16; ++attempt) {
+        SetLastError(ERROR_SUCCESS);
+        DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < buf.size() - 1 && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            buf.resize(len);
+            return buf;
+        }
+        buf.resize(buf.size() * 2);
+    }
+    return {};
+}
+#endif
+
 beammp_fs_string GetEP(const beammp_fs_char* P) {
     static beammp_fs_string Ret = [&]() {
-        beammp_fs_string path(P);
-        return path.substr(0, path.find_last_of(beammp_wide("\\/")) + 1);
+        beammp_fs_string path(P ? P : beammp_wide(""));
+        auto pos = path.find_last_of(beammp_wide("\\/"));
+        return pos == beammp_fs_string::npos ? beammp_fs_string() : path.substr(0, pos + 1);
     }();
     return Ret;
 }
 
 fs::path GetBP(const beammp_fs_char* P) {
     fs::path fspath = {};
+    std::error_code ec;
 #if defined(_WIN32)
-    beammp_fs_char path[256];
-    GetModuleFileNameW(nullptr, path, sizeof(path));
-    fspath = path;
+    std::wstring exePath = GetModuleExePathW();
+    if (!exePath.empty()) {
+        fspath = exePath;
+    } else if (P != nullptr && P[0] != L'\0') {
+        fspath = P;
+    } else {
+        fspath = fs::current_path(ec) / GetEN();
+    }
 #elif defined(__linux__)
-    fspath = fs::canonical("/proc/self/exe");
+    fspath = fs::canonical("/proc/self/exe", ec);
+    if (ec || fspath.empty()) {
+        fspath = P ? fs::path(P) : fs::current_path(ec) / GetEN();
+    }
 #elif defined(__APPLE__)
     pid_t pid = getpid();
-    char path[PROC_PIDPATHINFO_MAXSIZE];
+    char path[PROC_PIDPATHINFO_MAXSIZE] {};
     // While this is fine for a raw executable,
     // an application bundle is read-only and these files
     // should instead be placed in Application Support.
     proc_pidpath(pid, path, sizeof(path));
     fspath = std::string(path);
 #else
-    fspath = beammp_fs_string(P);
+    fspath = P ? fs::path(beammp_fs_string(P)) : fs::current_path(ec) / GetEN();
 #endif
-    fspath = fs::weakly_canonical(fspath.string() + "/..");
-#if defined(_WIN32)
-    return fspath.wstring();
-#else
-    return fspath.string();
-#endif
+    fs::path parent = fspath.parent_path();
+    ec.clear();
+    fs::path canonical = fs::weakly_canonical(parent, ec);
+    return ec ? parent : canonical;
 }
-
-#if defined(_WIN32)
-void ReLaunch() {
-    std::wstring Arg;
-    for (int c = 2; c <= options.argc; c++) {
-        Arg += Utils::ToWString(options.argv[c - 1]);
-        Arg += L" ";
-    }
-    info("Relaunch!");
-    if (HWND con = GetConsoleWindow()) {
-        system("cls");
-        ShowWindow(con, 0);
-    }
-    ShellExecuteW(nullptr, L"runas", (GetBP() / GetEN()).c_str(), Arg.c_str(), nullptr, SW_SHOWNORMAL);
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    exit(1);
-}
-void URelaunch() {
-    std::wstring Arg;
-    for (int c = 2; c <= options.argc; c++) {
-        Arg += Utils::ToWString(options.argv[c - 1]);
-        Arg += L" ";
-    }
-    fs::path ExePath = options.executable_name.empty() ? (GetBP() / GetEN()) : fs::absolute(Utils::ToWString(options.executable_name));
-    ShellExecuteW(nullptr, L"open", ExePath.c_str(), Arg.c_str(), nullptr, SW_SHOWNORMAL);
-    if (HWND con = GetConsoleWindow()) {
-        ShowWindow(con, 0);
-    }
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    exit(0);
-}
-#elif defined(__linux__)
-void ReLaunch() {
-    std::string Arg;
-    for (int c = 2; c <= options.argc; c++) {
-        Arg += options.argv[c - 1];
-        Arg += " ";
-    }
-    info("Relaunch!");
-    system("clear");
-    fs::path ExePath = options.executable_name.empty() ? (GetBP() / GetEN()) : fs::absolute(options.executable_name);
-    int ret = execv(ExePath.c_str(), const_cast<char**>(options.argv));
-    if (ret < 0) {
-        error(std::string("execv() failed with: ") + strerror(errno) + ". Failed to relaunch");
-        exit(1);
-    }
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    exit(1);
-}
-void URelaunch() {
-    fs::path ExePath = options.executable_name.empty() ? (GetBP() / GetEN()) : fs::absolute(options.executable_name);
-    int ret = execv(ExePath.c_str(), const_cast<char**>(options.argv));
-    if (ret < 0) {
-        error(std::string("execv() failed with: ") + strerror(errno) + ". Failed to relaunch");
-        exit(1);
-    }
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    exit(0);
-}
-#endif
 
 static fs::path GetCurExePath() {
+#if defined(_WIN32)
+    std::wstring exeW = GetModuleExePathW();
+    if (!exeW.empty()) {
+        return fs::path(exeW);
+    }
+    return GetBP() / GetEN();
+#else
     if (options.executable_name.empty()) {
         return GetBP() / GetEN();
     }
-    return fs::absolute(Utils::ToWString(options.executable_name));
+    std::error_code ec;
+    fs::path abs = fs::absolute(options.executable_name, ec);
+    return ec ? fs::path(options.executable_name) : abs;
+#endif
 }
 
 static fs::path GetLauncherDir(const fs::path& curExe) {
@@ -206,12 +145,83 @@ static fs::path GetLauncherDir(const fs::path& curExe) {
     return parent.empty() ? GetBP() : parent;
 }
 
+#if defined(_WIN32)
+static std::wstring BuildQuotedArgsW() {
+    std::wstring argLine;
+    for (int c = 1; c < options.argc; ++c) {
+        if (options.argv[c] == nullptr) {
+            continue;
+        }
+        if (!argLine.empty()) {
+            argLine += L" ";
+        }
+        argLine += Utils::QuoteWinArg(Utils::ToWString(options.argv[c]));
+    }
+    return argLine;
+}
+
+void ReLaunch() {
+    std::wstring arg = BuildQuotedArgsW();
+    info("Relaunch!");
+    fs::path exePath = GetCurExePath();
+    HINSTANCE res = ShellExecuteW(nullptr, L"runas", exePath.c_str(), arg.empty() ? nullptr : arg.c_str(), nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(res) <= 32) {
+        error("ReLaunch ShellExecuteW failed with code " + std::to_string(reinterpret_cast<INT_PTR>(res)));
+        return;
+    }
+    if (HWND con = GetConsoleWindow()) {
+        ShowWindow(con, SW_HIDE);
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    exit(1);
+}
+void URelaunch() {
+    std::wstring arg = BuildQuotedArgsW();
+    fs::path exePath = GetCurExePath();
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", exePath.c_str(), arg.empty() ? nullptr : arg.c_str(), nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(res) <= 32) {
+        error("URelaunch ShellExecuteW failed with code " + std::to_string(reinterpret_cast<INT_PTR>(res)));
+        return;
+    }
+    if (HWND con = GetConsoleWindow()) {
+        ShowWindow(con, SW_HIDE);
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    exit(0);
+}
+#elif defined(__linux__)
+void ReLaunch() {
+    info("Relaunch!");
+    system("clear");
+    fs::path ExePath = GetCurExePath();
+    int ret = execv(ExePath.c_str(), const_cast<char**>(options.argv));
+    if (ret < 0) {
+        error(std::string("execv() failed with: ") + strerror(errno) + ". Failed to relaunch");
+        exit(1);
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    exit(1);
+}
+void URelaunch() {
+    fs::path ExePath = GetCurExePath();
+    int ret = execv(ExePath.c_str(), const_cast<char**>(options.argv));
+    if (ret < 0) {
+        error(std::string("execv() failed with: ") + strerror(errno) + ". Failed to relaunch");
+        exit(1);
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    exit(0);
+}
+#endif
+
 static void CleanupStaleBackup() {
 #if defined(_WIN32)
     fs::path curExe = GetCurExePath();
     fs::path backExe = GetLauncherDir(curExe) / "BeamMP-Launcher.back";
     std::error_code ec;
     fs::remove(backExe, ec);
+    fs::path zipBak = GetLauncherDir(curExe) / "BeamMP.zip.bak";
+    fs::remove(zipBak, ec);
 #endif
 }
 
@@ -220,18 +230,26 @@ static bool TryParseReleaseTag(const std::string& tag, std::array<uint32_t, 3>& 
         return false;
     }
     size_t pos = (tag[0] == 'v' || tag[0] == 'V') ? 1 : 0;
+    size_t dashPos = tag.find('-', pos);
+    std::string_view core = (dashPos == std::string::npos)
+        ? std::string_view(tag).substr(pos)
+        : std::string_view(tag).substr(pos, dashPos - pos);
+    if (core.empty()) {
+        return false;
+    }
+    size_t cur = 0;
     out = { 0, 0, 0 };
     for (size_t i = 0; i < 3; ++i) {
-        size_t dot = tag.find('.', pos);
-        if (i < 2 && dot == std::string::npos) {
+        size_t dot = core.find('.', cur);
+        if (i < 2 && dot == std::string_view::npos) {
             return false;
         }
-        if (i == 2 && dot != std::string::npos) {
+        if (i == 2 && dot != std::string_view::npos) {
             return false;
         }
-        std::string_view part = (dot == std::string::npos)
-            ? std::string_view(tag).substr(pos)
-            : std::string_view(tag).substr(pos, dot - pos);
+        std::string_view part = (dot == std::string_view::npos)
+            ? core.substr(cur)
+            : core.substr(cur, dot - cur);
         if (part.empty()) {
             return false;
         }
@@ -241,8 +259,8 @@ static bool TryParseReleaseTag(const std::string& tag, std::array<uint32_t, 3>& 
             return false;
         }
         out[i] = val;
-        if (dot != std::string::npos) {
-            pos = dot + 1;
+        if (dot != std::string_view::npos) {
+            cur = dot + 1;
         }
     }
     return true;
@@ -262,8 +280,19 @@ static bool IsSameOrNewerTag(const std::string& localTag, const std::string& lat
     return false;
 }
 
+static bool IsAllowedReleaseAssetUrl(const std::string& url) {
+    return url.rfind("https://github.com/", 0) == 0
+        || url.rfind("https://objects.githubusercontent.com/", 0) == 0
+        || url.rfind("https://release-assets.githubusercontent.com/", 0) == 0;
+}
+
 static bool IsUpdateDeferred() {
-    return GameRunning.load() || IsAutoJoinPending() || (CoreGameConnected.load() && !Terminate);
+    return GameRunning.load() || IsAutoJoinPending() || (CoreGameConnected.load() && !Terminate.load());
+}
+
+static std::mutex gUpdateSwapMutex;
+void WaitForUpdateSwapBeforeExit() {
+    std::lock_guard lock(gUpdateSwapMutex);
 }
 
 static std::mutex gUpdateMutex;
@@ -287,21 +316,22 @@ UpdateSnapshot GetUpdateSnapshot() {
 }
 
 static void CheckPrivateUpdates() {
-    if (!AutoUpdate || UpdateRepo.empty() || options.no_update) {
+    const std::string repo = GetUpdateRepo();
+    if (!GetAutoUpdate() || repo.empty() || options.no_update) {
         SetUpdateSnapshot(UpdateState::Idle);
         return;
     }
     SetUpdateSnapshot(UpdateState::Checking);
-    std::string ApiUrl = "https://api.github.com/repos/" + UpdateRepo + "/releases/latest";
+    std::string ApiUrl = "https://api.github.com/repos/" + repo + "/releases/latest";
     std::string Body = HTTP::Get(ApiUrl);
     if (Body.empty()) {
-        warn("AutoUpdate: failed to reach GitHub releases (" + UpdateRepo + "), continuing offline.");
+        warn("AutoUpdate: failed to reach GitHub releases (" + repo + "), continuing offline.");
         SetUpdateSnapshot(UpdateState::Error, "", "Не удалось проверить обновления на GitHub.");
         return;
     }
     nlohmann::json Release = nlohmann::json::parse(Body, nullptr, false);
     if (Release.is_discarded() || !Release.is_object() || !Release.contains("tag_name") || !Release["tag_name"].is_string()) {
-        warn("AutoUpdate: invalid release JSON from " + UpdateRepo + ", skipping.");
+        warn("AutoUpdate: invalid release JSON from " + repo + ", skipping.");
         SetUpdateSnapshot(UpdateState::Error, "", "Некорректный ответ GitHub при проверке обновлений.");
         return;
     }
@@ -335,6 +365,10 @@ static void CheckPrivateUpdates() {
         }
         const std::string name = asset["name"].get<std::string>();
         const std::string url = asset["browser_download_url"].get<std::string>();
+        if (!IsAllowedReleaseAssetUrl(url)) {
+            warn("AutoUpdate: rejected untrusted asset URL for " + name + ": " + url);
+            continue;
+        }
         if (name == "BeamMP.zip") {
             zipUrl = url;
         }
@@ -420,29 +454,65 @@ static void RunPrivateUpdateDownload() {
         SetUiStatus(errMsg, true);
     };
 
-    bool updatedExe = false;
+    std::string zipBytes;
+    std::string exeBytes;
     bool anyAssetMatched = false;
     bool allOk = true;
     std::string firstErr;
+
     if (!zipUrl.empty()) {
         anyAssetMatched = true;
-        std::string ZipBytes = HTTP::Get(zipUrl, 120);
-        if (ZipBytes.size() <= 100 || ZipBytes[0] != 'P' || ZipBytes[1] != 'K') {
+        zipBytes = HTTP::Get(zipUrl, 120);
+        if (zipBytes.size() <= 100 || zipBytes[0] != 'P' || zipBytes[1] != 'K') {
             warn("AutoUpdate: downloaded BeamMP.zip is empty or invalid, skipping.");
             if (firstErr.empty()) firstErr = "Не удалось скачать BeamMP.zip (пустой или повреждённый файл).";
             allOk = false;
-        } else if (IsUpdateDeferred()) {
-            info("AutoUpdate: update " + LatestTag + " deferred before replacing BeamMP.zip.");
+        }
+    }
+#if defined(_WIN32)
+    if (allOk && !exeUrl.empty()) {
+        anyAssetMatched = true;
+        exeBytes = HTTP::Get(exeUrl, 120);
+        if (exeBytes.size() <= 100000 || exeBytes[0] != 'M' || exeBytes[1] != 'Z') {
+            warn("AutoUpdate: downloaded BeamMP-Launcher.exe is empty or invalid PE, skipping.");
+            if (firstErr.empty()) firstErr = "Не удалось скачать BeamMP-Launcher.exe (некорректный файл).";
+            allOk = false;
+        }
+    }
+#endif
+
+    if (!allOk) {
+        warn("AutoUpdate: incomplete update");
+        failUpdate(firstErr.empty() ? ("Не удалось обновить до " + LatestTag + ".") : firstErr);
+        return;
+    }
+    if (!anyAssetMatched) {
+        warn("AutoUpdate: no matching release assets found for " + LatestTag);
+        failUpdate("В релизе " + LatestTag + " не найдены файлы обновления.");
+        return;
+    }
+
+    bool updatedExe = false;
+    {
+        std::lock_guard swapLock(gUpdateSwapMutex);
+        if (IsUpdateDeferred()) {
+            info("AutoUpdate: update " + LatestTag + " deferred before applying update files.");
             SetUpdateSnapshot(UpdateState::Available, LatestTag);
             SetUiStatus("Закройте игру или отключитесь от сервера перед обновлением.", true);
             return;
-        } else {
-            fs::path TmpZip = BaseDir / "BeamMP.zip.new";
-            fs::path DstZip = BaseDir / "BeamMP.zip";
+        }
+
+        const fs::path TmpZip = BaseDir / "BeamMP.zip.new";
+        const fs::path DstZip = BaseDir / "BeamMP.zip";
+        const fs::path BakZip = BaseDir / "BeamMP.zip.bak";
+        bool backedUpZip = false;
+        bool replacedZip = false;
+
+        if (!zipBytes.empty()) {
             bool writeOk = false;
             {
                 std::ofstream out(TmpZip, std::ios::binary | std::ios::trunc);
-                out.write(ZipBytes.data(), static_cast<std::streamsize>(ZipBytes.size()));
+                out.write(zipBytes.data(), static_cast<std::streamsize>(zipBytes.size()));
                 out.flush();
                 writeOk = out.good();
             }
@@ -450,43 +520,47 @@ static void RunPrivateUpdateDownload() {
                 warn("AutoUpdate: failed writing BeamMP.zip.new");
                 std::error_code rmEc;
                 fs::remove(TmpZip, rmEc);
-                if (firstErr.empty()) firstErr = "Не удалось записать BeamMP.zip.new на диск.";
+                firstErr = "Не удалось записать BeamMP.zip.new на диск.";
                 allOk = false;
             } else {
                 std::error_code ec;
+                if (fs::exists(DstZip, ec) && !ec) {
+                    fs::remove(BakZip, ec);
+                    ec.clear();
+                    fs::copy_file(DstZip, BakZip, fs::copy_options::overwrite_existing, ec);
+                    if (!ec) {
+                        backedUpZip = true;
+                    } else {
+                        warn("AutoUpdate: failed backing up BeamMP.zip: " + ec.message());
+                    }
+                }
+                ec.clear();
                 fs::rename(TmpZip, DstZip, ec);
                 if (ec) {
                     warn("AutoUpdate: failed to replace BeamMP.zip: " + ec.message());
                     std::error_code rmEc;
                     fs::remove(TmpZip, rmEc);
-                    if (firstErr.empty()) firstErr = "Не удалось заменить BeamMP.zip: " + ec.message();
+                    if (backedUpZip) {
+                        fs::remove(BakZip, rmEc);
+                        backedUpZip = false;
+                    }
+                    firstErr = "Не удалось заменить BeamMP.zip: " + ec.message();
                     allOk = false;
                 } else {
-                    info("AutoUpdate: updated BeamMP.zip (" + std::to_string(ZipBytes.size()) + " bytes)");
+                    replacedZip = true;
+                    info("AutoUpdate: updated BeamMP.zip (" + std::to_string(zipBytes.size()) + " bytes)");
                 }
             }
         }
-    }
+
 #if defined(_WIN32)
-    if (!exeUrl.empty()) {
-        anyAssetMatched = true;
-        std::string ExeBytes = HTTP::Get(exeUrl, 120);
-        if (ExeBytes.size() <= 100000 || ExeBytes[0] != 'M' || ExeBytes[1] != 'Z') {
-            warn("AutoUpdate: downloaded BeamMP-Launcher.exe is empty or invalid PE, skipping.");
-            if (firstErr.empty()) firstErr = "Не удалось скачать BeamMP-Launcher.exe (некорректный файл).";
-            allOk = false;
-        } else if (IsUpdateDeferred()) {
-            info("AutoUpdate: update " + LatestTag + " deferred before replacing BeamMP-Launcher.exe.");
-            SetUpdateSnapshot(UpdateState::Available, LatestTag);
-            SetUiStatus("Закройте игру или отключитесь от сервера перед обновлением.", true);
-            return;
-        } else {
+        if (allOk && !exeBytes.empty()) {
             fs::path NewExe = BaseDir / "new_launcher.exe";
             fs::path BackExe = BaseDir / "BeamMP-Launcher.back";
             bool writeOk = false;
             {
                 std::ofstream out(NewExe, std::ios::binary | std::ios::trunc);
-                out.write(ExeBytes.data(), static_cast<std::streamsize>(ExeBytes.size()));
+                out.write(exeBytes.data(), static_cast<std::streamsize>(exeBytes.size()));
                 out.flush();
                 writeOk = out.good();
             }
@@ -494,15 +568,8 @@ static void RunPrivateUpdateDownload() {
                 warn("AutoUpdate: failed writing new_launcher.exe");
                 std::error_code rmEc;
                 fs::remove(NewExe, rmEc);
-                if (firstErr.empty()) firstErr = "Не удалось записать new_launcher.exe на диск.";
+                firstErr = "Не удалось записать new_launcher.exe на диск.";
                 allOk = false;
-            } else if (IsUpdateDeferred()) {
-                std::error_code rmEc;
-                fs::remove(NewExe, rmEc);
-                info("AutoUpdate: update " + LatestTag + " deferred before swapping launcher.");
-                SetUpdateSnapshot(UpdateState::Available, LatestTag);
-                SetUiStatus("Закройте игру или отключитесь от сервера перед обновлением.", true);
-                return;
             } else {
                 std::error_code ec;
                 fs::remove(BackExe, ec);
@@ -520,29 +587,39 @@ static void RunPrivateUpdateDownload() {
                         if (rollbackEc) {
                             error("AutoUpdate: rollback failed: " + rollbackEc.message());
                         }
-                        if (firstErr.empty()) firstErr = "Не удалось установить BeamMP-Launcher.exe: " + ec.message();
+                        std::error_code rmEc;
+                        fs::remove(NewExe, rmEc);
+                        firstErr = "Не удалось установить BeamMP-Launcher.exe: " + ec.message();
                         allOk = false;
                     }
                 } else {
                     warn("AutoUpdate: could not rename current launcher: " + ec.message());
                     std::error_code rmEc;
                     fs::remove(NewExe, rmEc);
-                    if (firstErr.empty()) firstErr = "Не удалось переименовать текущий BeamMP-Launcher.exe: " + ec.message();
+                    firstErr = "Не удалось переименовать текущий BeamMP-Launcher.exe: " + ec.message();
                     allOk = false;
                 }
             }
         }
-    }
 #endif
+
+        if (!allOk && replacedZip && backedUpZip) {
+            std::error_code restoreEc;
+            fs::rename(BakZip, DstZip, restoreEc);
+            if (restoreEc) {
+                error("AutoUpdate: failed restoring BeamMP.zip.bak: " + restoreEc.message());
+            } else {
+                info("AutoUpdate: restored BeamMP.zip from BeamMP.zip.bak after update failure.");
+            }
+        } else if (backedUpZip) {
+            std::error_code rmEc;
+            fs::remove(BakZip, rmEc);
+        }
+    }
 
     if (!allOk) {
         warn("AutoUpdate: incomplete update");
         failUpdate(firstErr.empty() ? ("Не удалось обновить до " + LatestTag + ".") : firstErr);
-        return;
-    }
-    if (!anyAssetMatched) {
-        warn("AutoUpdate: no matching release assets found for " + LatestTag);
-        failUpdate("В релизе " + LatestTag + " не найдены файлы обновления.");
         return;
     }
 
@@ -603,22 +680,22 @@ void InitLauncher() {
 }
 #endif
 
-size_t DirCount(const fs::path& path) {
-    return (size_t)std::distance(fs::directory_iterator { path }, fs::directory_iterator {});
-}
-
 void CheckMP(const beammp_fs_string& Path) {
-    if (!fs::exists(Path))
+    std::error_code ec;
+    if (!fs::exists(Path, ec) || ec)
         return;
-    size_t c = DirCount(fs::path(Path));
     try {
         for (auto& p : fs::directory_iterator(Path)) {
             if (p.exists() && !p.is_directory()) {
-                std::string Name = p.path().filename().string();
-                for (char& Ch : Name)
-                    Ch = char(tolower(Ch));
-                if (Name != "beammp.zip")
-                    fs::remove(p.path());
+                auto nameU8 = p.path().filename().u8string();
+                std::string Name(nameU8.begin(), nameU8.end());
+                for (char& Ch : Name) {
+                    Ch = static_cast<char>(std::tolower(static_cast<unsigned char>(Ch)));
+                }
+                if (Name != "beammp.zip") {
+                    std::error_code rmEc;
+                    fs::remove(p.path(), rmEc);
+                }
             }
         }
     } catch (...) {
@@ -629,31 +706,57 @@ void CheckMP(const beammp_fs_string& Path) {
 }
 
 void EnableMP() {
-    beammp_fs_string File(GetGamePath() / beammp_wide("mods/db.json"));
-    if (!fs::exists(File))
+    fs::path file(GetGamePath() / beammp_wide("mods/db.json"));
+    std::error_code ec;
+    if (!fs::exists(file, ec) || ec)
         return;
-    auto Size = fs::file_size(File);
-    if (Size < 2)
+    const uintmax_t size = fs::file_size(file, ec);
+    if (ec || size < 2 || size > 64ULL * 1024 * 1024)
         return;
-    std::ifstream db(File);
-    if (db.is_open()) {
-        std::string Data(Size, 0);
-        db.read(&Data[0], Size);
-        db.close();
-        nlohmann::json d = nlohmann::json::parse(Data, nullptr, false);
-        if (Data.at(0) != '{' || d.is_discarded()) {
-            // error("Failed to parse " + File); //TODO illegal formatting
+
+    std::ifstream db(file, std::ios::binary);
+    if (!db.is_open()) {
+        return;
+    }
+    std::string data(static_cast<size_t>(size), '\0');
+    db.read(data.data(), static_cast<std::streamsize>(data.size()));
+    data.resize(static_cast<size_t>(db.gcount()));
+    db.close();
+
+    if (data.empty() || data[0] != '{') {
+        return;
+    }
+    nlohmann::json d = nlohmann::json::parse(data, nullptr, false);
+    if (d.is_discarded() || !d.is_object()) {
+        return;
+    }
+    if (d.contains("mods") && d["mods"].is_object()
+        && d["mods"].contains("multiplayerbeammp") && d["mods"]["multiplayerbeammp"].is_object()) {
+        d["mods"]["multiplayerbeammp"]["active"] = true;
+        fs::path tmpFile = file;
+        tmpFile += ".tmp";
+        const std::string dumped = d.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        bool writeOk = false;
+        {
+            std::ofstream ofs(tmpFile, std::ios::binary | std::ios::trunc);
+            if (ofs.is_open()) {
+                ofs.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
+                ofs.flush();
+                writeOk = ofs.good();
+            }
+        }
+        if (!writeOk) {
+            std::error_code rmEc;
+            fs::remove(tmpFile, rmEc);
+            error(beammp_wide("Failed to write ") + tmpFile.native());
             return;
         }
-        if (d.contains("mods") && d["mods"].contains("multiplayerbeammp")) {
-            d["mods"]["multiplayerbeammp"]["active"] = true;
-            std::ofstream ofs(File);
-            if (ofs.is_open()) {
-                ofs << d.dump();
-                ofs.close();
-            } else {
-                error(beammp_wide("Failed to write ") + File);
-            }
+        ec.clear();
+        fs::rename(tmpFile, file, ec);
+        if (ec) {
+            std::error_code rmEc;
+            fs::remove(tmpFile, rmEc);
+            error(beammp_wide("Failed to replace ") + file.native() + beammp_wide(": ") + Utils::ToWString(ec.message()));
         }
     }
 }
@@ -689,7 +792,7 @@ void PreGame(const beammp_fs_string& GamePath) {
         if (fs::exists(LocalZip)) {
             std::string SrcHash = Utils::GetSha256HashReallyFastFile(LocalZip.native());
             std::string DstHash = fs::exists(ZipPath) ? Utils::GetSha256HashReallyFastFile(ZipPath.native()) : "";
-            if (SrcHash != DstHash) {
+            if (!SrcHash.empty() && SrcHash != DstHash) {
                 info("Installing local BeamMP.zip into mods/multiplayer/ (" + SrcHash.substr(0, 8) + ")");
                 std::error_code ec;
                 fs::copy_file(LocalZip, ZipPath, fs::copy_options::overwrite_existing, ec);
@@ -704,7 +807,8 @@ void PreGame(const beammp_fs_string& GamePath) {
         beammp_fs_string Target(GetGamePath() / beammp_wide("mods/unpacked/beammp"));
 
         if (fs::is_directory(Target) && !fs::is_directory(Target + beammp_wide("/.git"))) {
-            fs::remove_all(Target);
+            std::error_code rmEc;
+            fs::remove_all(Target, rmEc);
         }
     }
 }

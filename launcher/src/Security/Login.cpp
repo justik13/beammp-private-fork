@@ -16,7 +16,6 @@ namespace fs = std::filesystem;
 std::string PublicKey;
 std::string PrivateKey;
 extern bool LoginAuth;
-extern std::string Username;
 extern std::string UserRole;
 extern int UserID;
 
@@ -26,13 +25,16 @@ void UpdateKey(const char*) {
 
 std::string Login(const std::string& fields) {
     if (fields == "LO") {
-        Username = "";
+        SetUsername("");
         UserRole = "";
         UserID = -1;
         LoginAuth = false;
         return "";
     }
-    std::string nick = ConfiguredNickname.empty() ? "Player" : ConfiguredNickname;
+    std::string nick = GetConfiguredNickname();
+    if (nick.empty()) {
+        nick = "Player";
+    }
     nlohmann::json d = nlohmann::json::parse(fields, nullptr, false);
     if (!d.is_discarded() && d.is_object()) {
         if (d.contains("Guest") && d["Guest"].is_string() && !d["Guest"].get<std::string>().empty()) {
@@ -41,15 +43,15 @@ std::string Login(const std::string& fields) {
             nick = d["username"].get<std::string>();
         }
     }
-    Username = nick;
+    SetUsername(nick);
     UserRole = "USER";
     UserID = 1;
     LoginAuth = true;
     PublicKey.clear();
-    info("Offline login as '" + Username + "'");
+    info("Offline login as '" + nick + "'");
     nlohmann::json resp = {
         { "success", true },
-        { "username", Username },
+        { "username", nick },
         { "role", UserRole },
         { "message", "Private fork offline login" }
     };
@@ -57,12 +59,17 @@ std::string Login(const std::string& fields) {
 }
 
 void CheckLocalKey() {
-    if (Username.empty()) {
-        Username = ConfiguredNickname.empty() ? "Player" : ConfiguredNickname;
+    std::string nick = GetUsername();
+    if (nick.empty()) {
+        nick = GetConfiguredNickname();
+        if (nick.empty()) {
+            nick = "Player";
+        }
+        SetUsername(nick);
     }
     UserRole = "USER";
     UserID = 1;
     LoginAuth = true;
     PublicKey.clear();
-    info("Offline auth active: nickname='" + Username + "'");
+    info("Offline auth active: nickname='" + nick + "'");
 }

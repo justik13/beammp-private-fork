@@ -5,7 +5,13 @@
 */
 
 
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <filesystem>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
 #include "Utils.h"
 #if defined(_WIN32)
 #include <shlobj_core.h>
@@ -13,12 +19,10 @@
 #include "vdf_parser.hpp"
 #include <pwd.h>
 #include <unistd.h>
-#include <vector>
 #endif
 #include "Logger.h"
 #include <fstream>
 #include <string>
-#include <thread>
 
 #define MAX_KEY_LENGTH 255
 #define MAX_VALUE_NAME 16383
@@ -28,43 +32,42 @@ beammp_fs_string GameDir;
 
 void lowExit(int code) {
     TraceBack = 0;
-    std::string msg = "Failed to find the game please launch it. Report this if the issue persists code ";
-    error(msg + std::to_string(code));
-    std::this_thread::sleep_for(std::chrono::seconds(10));
-    exit(2);
+    std::string msg = "Failed to find the game please launch it. Report this if the issue persists code " + std::to_string(code);
+    error(msg);
+    throw std::runtime_error(msg);
 }
 
 beammp_fs_string GetGameDir() {
 #if defined(_WIN32)
-    return GameDir.substr(0, GameDir.find_last_of('\\'));
+    auto pos = GameDir.find_last_of(L'\\');
+    return pos == beammp_fs_string::npos ? GameDir : GameDir.substr(0, pos);
 #elif defined(__linux__)
-    return GameDir.substr(0, GameDir.find_last_of('/'));
+    auto pos = GameDir.find_last_of('/');
+    return pos == beammp_fs_string::npos ? GameDir : GameDir.substr(0, pos);
 #endif
 }
 #ifdef _WIN32
 LONG OpenKey(HKEY root, const char* path, PHKEY hKey) {
-    return RegOpenKeyEx(root, reinterpret_cast<LPCSTR>(path), 0, KEY_READ, hKey);
+    return RegOpenKeyExA(root, path, 0, KEY_READ, hKey);
 }
 std::wstring QueryKey(HKEY hKey, int ID) {
-    wchar_t* achKey; // buffer for subkey name
-    DWORD cbName; // size of name string
+    std::array<wchar_t, MAX_KEY_LENGTH> achKey {}; // buffer for subkey name
+    DWORD cbName = 0; // size of name string
     TCHAR achClass[MAX_PATH] = TEXT(""); // buffer for class name
     DWORD cchClassName = MAX_PATH; // size of class string
     DWORD cSubKeys = 0; // number of subkeys
-    DWORD cbMaxSubKey; // longest subkey size
-    DWORD cchMaxClass; // longest class string
-    DWORD cValues; // number of values for key
-    DWORD cchMaxValue; // longest value name
-    DWORD cbMaxValueData; // longest value data
-    DWORD cbSecurityDescriptor; // size of security descriptor
-    FILETIME ftLastWriteTime; // last write time
+    DWORD cbMaxSubKey = 0; // longest subkey size
+    DWORD cchMaxClass = 0; // longest class string
+    DWORD cValues = 0; // number of values for key
+    DWORD cchMaxValue = 0; // longest value name
+    DWORD cbMaxValueData = 0; // longest value data
+    DWORD cbSecurityDescriptor = 0; // size of security descriptor
+    FILETIME ftLastWriteTime {}; // last write time
 
-    DWORD i, retCode;
-
-    wchar_t* achValue = new wchar_t[MAX_VALUE_NAME];
+    std::vector<wchar_t> achValue(MAX_VALUE_NAME, L'\0');
     DWORD cchValue = MAX_VALUE_NAME;
 
-    retCode = RegQueryInfoKey(
+    DWORD retCode = RegQueryInfoKey(
         hKey, // key handle
         achClass, // buffer for class name
         &cchClassName, // size of class string
@@ -77,38 +80,51 @@ std::wstring QueryKey(HKEY hKey, int ID) {
         &cbMaxValueData, // longest value data
         &cbSecurityDescriptor, // security descriptor
         &ftLastWriteTime); // last write time
+    if (retCode != ERROR_SUCCESS) {
+        return L"";
+    }
 
-    BYTE* buffer = new BYTE[cbMaxValueData];
-    ZeroMemory(buffer, cbMaxValueData);
+    constexpr DWORD kMaxRegDataBytes = 16 * 1024 * 1024;
+    if (cbMaxValueData > kMaxRegDataBytes) {
+        return L"";
+    }
+    std::vector<BYTE> buffer(static_cast<size_t>(cbMaxValueData) + sizeof(wchar_t), 0);
+
     if (cSubKeys) {
-        for (i = 0; i < cSubKeys; i++) {
-            cbName = MAX_KEY_LENGTH;
-            retCode = RegEnumKeyExW(hKey, i, achKey, &cbName, nullptr, nullptr, nullptr, &ftLastWriteTime);
+        for (DWORD i = 0; i < cSubKeys; i++) {
+            cbName = static_cast<DWORD>(achKey.size());
+            achKey[0] = L'\0';
+            retCode = RegEnumKeyExW(hKey, i, achKey.data(), &cbName, nullptr, nullptr, nullptr, &ftLastWriteTime);
             if (retCode == ERROR_SUCCESS) {
-                if (wcscmp(achKey, L"Steam App 284160") == 0) {
-                    return achKey;
+                if (wcscmp(achKey.data(), L"Steam App 284160") == 0) {
+                    return std::wstring(achKey.data());
                 }
             }
         }
     }
     if (cValues) {
-        for (i = 0, retCode = ERROR_SUCCESS; i < cValues; i++) {
-            cchValue = MAX_VALUE_NAME;
-            achValue[0] = '\0';
-            retCode = RegEnumValueW(hKey, i, achValue, &cchValue, nullptr, nullptr, nullptr, nullptr);
+        for (DWORD i = 0; i < cValues; i++) {
+            cchValue = static_cast<DWORD>(achValue.size());
+            achValue[0] = L'\0';
+            retCode = RegEnumValueW(hKey, i, achValue.data(), &cchValue, nullptr, nullptr, nullptr, nullptr);
             if (retCode == ERROR_SUCCESS) {
                 DWORD lpData = cbMaxValueData;
-                buffer[0] = '\0';
-                LONG dwRes = RegQueryValueExW(hKey, achValue, nullptr, nullptr, buffer, &lpData);
-                std::wstring data = (wchar_t*)(buffer);
-                std::wstring key = achValue;
-
+                std::fill(buffer.begin(), buffer.end(), BYTE { 0 });
+                LONG dwRes = RegQueryValueExW(hKey, achValue.data(), nullptr, nullptr, buffer.data(), &lpData);
+                if (dwRes != ERROR_SUCCESS) {
+                    continue;
+                }
+                const size_t nullOffset = std::min<size_t>(lpData, buffer.size() - sizeof(wchar_t));
+                buffer[nullOffset] = 0;
+                buffer[nullOffset + 1] = 0;
+                std::wstring data(reinterpret_cast<const wchar_t*>(buffer.data()));
+                std::wstring key(achValue.data());
 
                 switch (ID) {
                 case 1:
                     if (key == L"SteamExe") {
                         auto p = data.find_last_of(L"/\\");
-                        if (p != std::string::npos) {
+                        if (p != std::wstring::npos) {
                             return data.substr(0, p);
                         }
                     }
@@ -124,17 +140,17 @@ std::wstring QueryKey(HKEY hKey, int ID) {
                 case 4:
                     if (key == L"userpath_override")
                         return data;
+                    break;
                 case 5:
                     if (key == L"Local AppData")
                         return data;
+                    break;
                 default:
                     break;
                 }
             }
         }
     }
-    delete[] achValue;
-    delete[] buffer;
     return L"";
 }
 #endif
@@ -162,54 +178,68 @@ void FileList(std::vector<std::string>& a, const std::string& Path) {
 }
 void LegitimacyCheck() {
 #if defined(_WIN32)
-    wchar_t* appDataPath = new wchar_t[MAX_PATH];
-    HRESULT result = SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, appDataPath);
+    std::array<wchar_t, MAX_PATH> appDataPath {};
+    HRESULT result = SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, appDataPath.data());
 
     if (!SUCCEEDED(result)) {
-        fatal("Cannot get Local Appdata directory");
+        throw std::runtime_error("Cannot get Local Appdata directory");
     }
 
-    auto BeamNGAppdataPath = std::filesystem::path(appDataPath) / "BeamNG";
+    auto BeamNGAppdataPath = std::filesystem::path(appDataPath.data()) / "BeamNG";
 
-    if (const auto beamngIniPath = BeamNGAppdataPath / "BeamNG.Drive.ini"; exists(beamngIniPath)) {
-        if (std::ifstream beamngIni(beamngIniPath); beamngIni.is_open()) {
-            std::string contents((std::istreambuf_iterator(beamngIni)), std::istreambuf_iterator<char>());
-            beamngIni.close();
+    if (const auto beamngIniPath = BeamNGAppdataPath / "BeamNG.Drive.ini"; fs::exists(beamngIniPath)) {
+        std::ifstream beamngIni(beamngIniPath, std::ios::binary);
+        if (!beamngIni.is_open()) {
+            lowExit(3);
+        }
+        std::string contents((std::istreambuf_iterator<char>(beamngIni)), std::istreambuf_iterator<char>());
+        beamngIni.close();
 
-            if (contents.size() >= 3 && (unsigned char)contents[0] == 0xEF && (unsigned char)contents[1] == 0xBB && (unsigned char)contents[2] == 0xBF) {
-                contents = contents.substr(3);
-            }
+        if (contents.size() >= 3 && (unsigned char)contents[0] == 0xEF && (unsigned char)contents[1] == 0xBB && (unsigned char)contents[2] == 0xBF) {
+            contents = contents.substr(3);
+        }
 
-            auto ini = Utils::ParseINI(contents);
-            if (ini.empty())
-                lowExit(3);
-            else
-                debug("Successfully parsed BeamNG.Drive.ini");
+        auto ini = Utils::ParseINI(contents);
+        if (ini.empty())
+            lowExit(3);
+        else
+            debug("Successfully parsed BeamNG.Drive.ini");
 
-            if (ini.contains("installPath")) {
-                std::wstring installPath = Utils::ToWString(std::get<std::string>(ini["installPath"]));
-                installPath.erase(0, installPath.find_first_not_of(L" \t"));
-
-                if (installPath = std::filesystem::path(Utils::ExpandEnvVars(installPath)); std::filesystem::exists(installPath)) {
-                    GameDir = installPath;
-                    debug(L"GameDir from BeamNG.Drive.ini: " + installPath);
-                } else {
-                    lowExit(4);
-                }
+        if (ini.contains("installPath") && std::holds_alternative<std::string>(ini["installPath"])) {
+            std::wstring installPath = Utils::ToWString(std::get<std::string>(ini["installPath"]));
+            size_t first = installPath.find_first_not_of(L" \t");
+            if (first == std::wstring::npos) {
+                installPath.clear();
             } else {
-                lowExit(5);
+                installPath.erase(0, first);
             }
+
+            if (installPath = std::filesystem::path(Utils::ExpandEnvVars(installPath)).wstring();
+                !installPath.empty() && std::filesystem::exists(installPath)) {
+                GameDir = installPath;
+                debug(L"GameDir from BeamNG.Drive.ini: " + installPath);
+            } else {
+                lowExit(4);
+            }
+        } else {
+            lowExit(5);
         }
     } else {
-        std::wstring Result;
-
         std::string K3 = R"(Software\BeamNG\BeamNG.drive)";
-
-        HKEY hKey;
+        HKEY hKey = nullptr;
 
         LONG dwRegOPenKey = OpenKey(HKEY_CURRENT_USER, K3.c_str(), &hKey);
         if (dwRegOPenKey == ERROR_SUCCESS) {
-            Result = QueryKey(hKey, 3);
+            struct KeyGuard {
+                HKEY key;
+                ~KeyGuard() {
+                    if (key != nullptr) {
+                        RegCloseKey(key);
+                    }
+                }
+            } keyGuard { hKey };
+
+            std::wstring Result = QueryKey(hKey, 3);
             if (Result.empty()) {
                 debug("Failed to QUERY key HKEY_CURRENT_USER\\Software\\BeamNG\\BeamNG.drive");
                 lowExit(6);
@@ -220,14 +250,13 @@ void LegitimacyCheck() {
             debug("Failed to OPEN key HKEY_CURRENT_USER\\Software\\BeamNG\\BeamNG.drive");
             lowExit(7);
         }
-        K3.clear();
-        Result.clear();
-        RegCloseKey(hKey);
     }
-
-    delete[] appDataPath;
 #elif defined(__linux__)
     struct passwd* pw = getpwuid(getuid());
+    if (pw == nullptr || pw->pw_dir == nullptr) {
+        error("Failed to determine user home directory.");
+        return;
+    }
     std::filesystem::path homeDir = pw->pw_dir;
 
     // Right now only steam is supported
@@ -249,7 +278,6 @@ void LegitimacyCheck() {
             steamappsFolderFound = true;
             libraryFoldersPath = steamappsPath / "libraryfolders.vdf";
             if (std::filesystem::exists(libraryFoldersPath)) {
-                libraryFoldersPath = libraryFoldersPath;
                 libraryFoldersFound = true;
                 break;
             }
@@ -266,10 +294,26 @@ void LegitimacyCheck() {
     }
 
     std::ifstream libraryFolders(libraryFoldersPath);
+    if (!libraryFolders.is_open()) {
+        error("Failed to open libraryfolders.vdf.");
+        return;
+    }
     auto root = tyti::vdf::read(libraryFolders);
-    for (auto folderInfo : root.childs) {
-        if ((folderInfo.second->childs["apps"]->attribs).contains("284160") && std::filesystem::exists(folderInfo.second->attribs["path"] + "/steamapps/common/BeamNG.drive/integrity.json")){
-            GameDir = folderInfo.second->attribs["path"] + "/steamapps/common/BeamNG.drive/";
+    for (const auto& folderInfo : root.childs) {
+        if (!folderInfo.second) {
+            continue;
+        }
+        auto appsIt = folderInfo.second->childs.find("apps");
+        if (appsIt == folderInfo.second->childs.end() || !appsIt->second) {
+            continue;
+        }
+        auto pathIt = folderInfo.second->attribs.find("path");
+        if (pathIt == folderInfo.second->attribs.end()) {
+            continue;
+        }
+        if (appsIt->second->attribs.contains("284160")
+            && std::filesystem::exists(pathIt->second + "/steamapps/common/BeamNG.drive/integrity.json")) {
+            GameDir = pathIt->second + "/steamapps/common/BeamNG.drive/";
             break;
         }
     }
@@ -282,16 +326,47 @@ void LegitimacyCheck() {
 std::string CheckVer(const std::filesystem::path& dir) {
     std::string temp;
     std::filesystem::path Path = dir / beammp_wide("integrity.json");
-    std::ifstream f(Path.c_str(), std::ios::binary);
-    int Size = int(std::filesystem::file_size(Path));
-    std::string vec(Size, 0);
-    f.read(&vec[0], Size);
+    std::error_code ec;
+    if (!fs::exists(Path, ec) || ec) {
+        return "";
+    }
+    const uintmax_t rawSize = fs::file_size(Path, ec);
+    if (ec || rawSize == 0 || rawSize > 64ULL * 1024 * 1024) {
+        return "";
+    }
+    std::ifstream f(Path, std::ios::binary);
+    if (!f.is_open()) {
+        return "";
+    }
+    std::string vec(static_cast<size_t>(rawSize), '\0');
+    f.read(vec.data(), static_cast<std::streamsize>(vec.size()));
+    vec.resize(static_cast<size_t>(f.gcount()));
     f.close();
 
-    vec = vec.substr(vec.find_last_of("version"), vec.find_last_of('"'));
-    for (const char& a : vec) {
-        if (isdigit(a) || a == '.')
+    size_t keyPos = vec.rfind("\"version\"");
+    if (keyPos == std::string::npos) {
+        keyPos = vec.rfind("version");
+    }
+    if (keyPos == std::string::npos) {
+        return "";
+    }
+    size_t colonPos = vec.find(':', keyPos);
+    if (colonPos == std::string::npos) {
+        return "";
+    }
+    size_t quoteStart = vec.find('"', colonPos + 1);
+    if (quoteStart == std::string::npos) {
+        return "";
+    }
+    size_t quoteEnd = vec.find('"', quoteStart + 1);
+    if (quoteEnd == std::string::npos || quoteEnd <= quoteStart + 1) {
+        return "";
+    }
+    std::string_view verView(vec.data() + quoteStart + 1, quoteEnd - quoteStart - 1);
+    for (char a : verView) {
+        if (std::isdigit(static_cast<unsigned char>(a)) || a == '.') {
             temp += a;
+        }
     }
     return temp;
 }

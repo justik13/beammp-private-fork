@@ -43,12 +43,11 @@
 #include "ReleaseTag.h"
 #endif
 #ifndef LAUNCHER_RELEASE_TAG
-#define LAUNCHER_RELEASE_TAG "v1.0.3"
+#define LAUNCHER_RELEASE_TAG "v1.1.0"
 #endif
 
 namespace fs = std::filesystem;
 
-extern std::string Username;
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 static ID3D11Device* g_pd3dDevice = nullptr;
@@ -430,12 +429,12 @@ int RunLauncherGui() {
 
     char nickBuf[64] {};
     char resDirBuf[512] {};
-    bool autoUpdateVal = AutoUpdate;
+    bool autoUpdateVal = GetAutoUpdate();
 
     CopyToBuf(ipBuf, sizeof(ipBuf), LastConnectIP);
-    CopyToBuf(passBuf, sizeof(passBuf), ServerPassword);
-    CopyToBuf(nickBuf, sizeof(nickBuf), ConfiguredNickname);
-    CopyToBuf(resDirBuf, sizeof(resDirBuf), PathToUtf8(CachingDirectory));
+    CopyToBuf(passBuf, sizeof(passBuf), GetServerPassword());
+    CopyToBuf(nickBuf, sizeof(nickBuf), GetConfiguredNickname());
+    CopyToBuf(resDirBuf, sizeof(resDirBuf), PathToUtf8(GetCachingDirectory()));
 
     bool done = false;
     while (!done) {
@@ -456,9 +455,13 @@ int RunLauncherGui() {
 
         if (g_ResizeWidth != 0 && g_ResizeHeight != 0) {
             CleanupRenderTarget();
-            g_pSwapChain->ResizeBuffers(0, g_ResizeWidth, g_ResizeHeight, DXGI_FORMAT_UNKNOWN, 0);
+            HRESULT resizeHr = g_pSwapChain->ResizeBuffers(0, g_ResizeWidth, g_ResizeHeight, DXGI_FORMAT_UNKNOWN, 0);
             g_ResizeWidth = g_ResizeHeight = 0;
-            CreateRenderTarget();
+            if (SUCCEEDED(resizeHr)) {
+                CreateRenderTarget();
+            } else {
+                error("DX11 ResizeBuffers failed: " + std::to_string(static_cast<long>(resizeHr)));
+            }
         }
 
         ImGui_ImplDX11_NewFrame();
@@ -506,7 +509,9 @@ int RunLauncherGui() {
                 ImGui::TextDisabled("Порт");
                 ImGui::SetNextItemWidth(portW);
                 ImGui::InputInt("##port", &portVal, 0, 0);
-                portVal = std::clamp(portVal, 1, 65535);
+                if (ImGui::IsItemDeactivatedAfterEdit()) {
+                    portVal = std::clamp(portVal, 1, 65535);
+                }
                 ImGui::EndGroup();
 
                 ImGui::Spacing();
@@ -523,13 +528,14 @@ int RunLauncherGui() {
 
                 ImGui::Spacing();
 
-                const bool isBusy = IsAutoJoinPending() || (CoreGameConnected.load() && !Terminate);
+                const bool isBusy = IsAutoJoinPending() || (CoreGameConnected.load() && !Terminate.load());
+                const std::string curNick = GetConfiguredNickname();
                 if (!isBusy) {
                     if (AccentButton("Подключиться", ImVec2(145.0f * dpiScale, 0))) {
                         std::string nickErr;
                         std::string ipStr;
                         ResolveIpAndPort(ipBuf, sizeof(ipBuf), portVal, ipStr);
-                        if (!ValidateNickname(ConfiguredNickname, nickErr)) {
+                        if (!ValidateNickname(curNick, nickErr)) {
                             connectErr = nickErr + " (проверьте вкладку «Настройки»)";
                         } else if (portVal < 1 || portVal > 65535) {
                             connectErr = "Порт должен быть от 1 до 65535.";
@@ -537,7 +543,7 @@ int RunLauncherGui() {
                             connectErr.clear();
                             LastConnectIP = ipStr;
                             LastConnectPort = portVal;
-                            ServerPassword = passBuf;
+                            SetServerPassword(passBuf);
                             ConfigSave();
                             RequestAutoJoin(ipStr, portVal, passBuf);
                         }
@@ -585,13 +591,13 @@ int RunLauncherGui() {
                     const float errPadX = st.WindowPadding.x * 2.0f;
                     const float errPadY = st.WindowPadding.y * 2.0f;
                     const float maxErrBoxH = 92.0f * dpiScale;
-                    const float baseInnerW = std::max(120.0f, ImGui::GetContentRegionAvail().x - errPadX);
-                    const float baseWrapW = std::max(60.0f, baseInnerW - copyBtnW - st.ItemSpacing.x);
+                    const float baseInnerW = std::max(120.0f * dpiScale, ImGui::GetContentRegionAvail().x - errPadX);
+                    const float baseWrapW = std::max(60.0f * dpiScale, baseInnerW - copyBtnW - st.ItemSpacing.x);
                     const float baseTextH = ImGui::CalcTextSize(activeErr.c_str(), nullptr, false, baseWrapW).y;
                     const float baseErrH = std::max(baseTextH, ImGui::GetFrameHeight()) + errPadY;
                     const bool needsScroll = (baseErrH > maxErrBoxH);
-                    const float errInnerW = std::max(120.0f, baseInnerW - (needsScroll ? st.ScrollbarSize : 0.0f));
-                    const float errWrapW = std::max(60.0f, errInnerW - copyBtnW - st.ItemSpacing.x);
+                    const float errInnerW = std::max(120.0f * dpiScale, baseInnerW - (needsScroll ? st.ScrollbarSize : 0.0f));
+                    const float errWrapW = std::max(60.0f * dpiScale, errInnerW - copyBtnW - st.ItemSpacing.x);
                     const float errH = std::max(ImGui::CalcTextSize(activeErr.c_str(), nullptr, false, errWrapW).y, ImGui::GetFrameHeight()) + errPadY;
                     ImGui::BeginChild("##ConnectErrorBox", ImVec2(0, std::min(errH, maxErrBoxH)), true);
                     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + errWrapW);
@@ -647,7 +653,7 @@ int RunLauncherGui() {
                         ImGui::SameLine();
                         if (ImGui::Button("Подключить", ImVec2(goW, 0))) {
                             std::string nickErr;
-                            if (!ValidateNickname(ConfiguredNickname, nickErr)) {
+                            if (!ValidateNickname(curNick, nickErr)) {
                                 connectErr = nickErr + " (проверьте вкладку «Настройки»)";
                             } else {
                                 connectErr.clear();
@@ -656,7 +662,7 @@ int RunLauncherGui() {
                                 CopyToBuf(passBuf, sizeof(passBuf), bm.password);
                                 LastConnectIP = bm.ip;
                                 LastConnectPort = bm.port;
-                                ServerPassword = bm.password;
+                                SetServerPassword(bm.password);
                                 ConfigSave();
                                 RequestAutoJoin(bm.ip, bm.port, bm.password);
                             }
@@ -716,7 +722,9 @@ int RunLauncherGui() {
                     fs::path dirPath = fs::path(Utils::ToWString(dirStr));
                     std::error_code ec;
                     fs::create_directories(dirPath, ec);
-                    ShellExecuteW(hwnd, L"explore", fs::absolute(dirPath).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    std::error_code absEc;
+                    fs::path absPath = fs::absolute(dirPath, absEc);
+                    ShellExecuteW(hwnd, L"explore", (absEc ? dirPath : absPath).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 }
 
                 ImGui::Spacing();
@@ -733,10 +741,10 @@ int RunLauncherGui() {
                     std::string trimmedNick = TrimAscii(nickBuf);
                     std::string trimmedDir = TrimAscii(resDirBuf);
                     if (trimmedDir.empty()) trimmedDir = "./Resources";
-                    ConfiguredNickname = trimmedNick;
-                    Username = trimmedNick;
-                    CachingDirectory = fs::path(Utils::ToWString(trimmedDir));
-                    AutoUpdate = autoUpdateVal;
+                    SetConfiguredNickname(trimmedNick);
+                    SetUsername(trimmedNick);
+                    SetCachingDirectory(fs::path(Utils::ToWString(trimmedDir)));
+                    SetAutoUpdate(autoUpdateVal);
                     if (ConfigSave()) {
                         SetUiStatus("Настройки сохранены в Launcher.cfg");
                     } else {
@@ -769,7 +777,7 @@ int RunLauncherGui() {
             const float updH = ImGui::GetTextLineHeight() + padY * 2.0f;
             const float rightX = ImGui::GetWindowContentRegionMax().x;
             const ImVec2 savedCursor = ImGui::GetCursorPos();
-            ImGui::SetCursorPos(ImVec2(std::max(180.0f * dpiScale, rightX - updW), tabBarTopY + std::max(0.0f, (tabBarH - updH) * 0.5f)));
+            ImGui::SetCursorPos(ImVec2(std::max(260.0f * dpiScale, rightX - updW), tabBarTopY + std::max(0.0f, (tabBarH - updH) * 0.5f)));
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padX, padY));
             if (isDownloading) {
                 ImGui::BeginDisabled();
@@ -811,8 +819,9 @@ int RunLauncherGui() {
         dl->AddCircleFilled(ImVec2(cur.x + dotR + 2.0f, lineCenterY), dotR, ImGui::ColorConvertFloat4ToU32(dotCol));
 
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + dotR * 2.0f + 10.0f);
-        const float nickW = ImGui::CalcTextSize(ConfiguredNickname.c_str()).x;
-        const float maxStatusW = std::max(60.0f, ImGui::GetContentRegionAvail().x - nickW - 14.0f);
+        const std::string footerNick = GetConfiguredNickname();
+        const float nickW = ImGui::CalcTextSize(footerNick.c_str()).x;
+        const float maxStatusW = std::max(60.0f * dpiScale, ImGui::GetContentRegionAvail().x - nickW - 14.0f * dpiScale);
         const ImVec2 clipMin = ImGui::GetCursorScreenPos();
         const ImVec2 clipMax(clipMin.x + maxStatusW, clipMin.y + ImGui::GetTextLineHeight() + 2.0f);
         ImGui::PushClipRect(clipMin, clipMax, true);
@@ -829,15 +838,17 @@ int RunLauncherGui() {
         }
 
         ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - nickW);
-        ImGui::TextDisabled("%s", ConfiguredNickname.c_str());
+        ImGui::TextDisabled("%s", footerNick.c_str());
 
         ImGui::End();
 
         ImGui::Render();
-        const float clearColor[4] = { 0.094f, 0.102f, 0.122f, 1.00f };
-        g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
-        g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clearColor);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        if (g_mainRenderTargetView) {
+            const float clearColor[4] = { 0.094f, 0.102f, 0.122f, 1.00f };
+            g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
+            g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clearColor);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        }
         g_pSwapChain->Present(1, 0);
     }
 
@@ -848,6 +859,7 @@ int RunLauncherGui() {
     CleanupDeviceD3D();
     ::DestroyWindow(hwnd);
     ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    WaitForUpdateSwapBeforeExit();
     ExitProcess(0);
 }
 

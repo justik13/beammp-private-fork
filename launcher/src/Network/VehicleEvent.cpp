@@ -10,11 +10,19 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <iostream>
 #include <mutex>
 #include <vector>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
 #include <ws2tcpip.h>
 #elif defined(__linux__)
 #include <arpa/inet.h>
@@ -26,28 +34,45 @@
 #endif
 
 #include "Network/network.hpp"
+#include <limits>
 
 int LastPort;
 std::string LastIP;
-SOCKET TCPSock = -1;
+std::atomic<uint64_t> TCPSock { static_cast<uint64_t>(INVALID_SOCKET) };
 
-bool CheckBytes(int32_t Bytes, int32_t Expected) {
+static void CloseSocketSafe(uint64_t sock) {
+    if (sock == static_cast<uint64_t>(INVALID_SOCKET)) {
+        return;
+    }
+    uint64_t expected = sock;
+    if (TCPSock.compare_exchange_strong(expected, static_cast<uint64_t>(INVALID_SOCKET))) {
+        KillSocket(sock);
+    }
+}
+
+static bool CheckBytesForSock(int32_t Bytes, int32_t Expected, uint64_t Sock) {
     if (Bytes == 0) {
         debug("(TCP) Connection closing...");
-        Terminate = true;
+        Terminate.store(true);
         return false;
     } else if (Bytes < 0) {
-        debug("(TCP CB) recv failed with error: " + std::to_string(WSAGetLastError()));
-        KillSocket(TCPSock);
-        Terminate = true;
+        debug("(TCP CB) recv/send failed with error: " + std::to_string(WSAGetLastError()));
+        if (Sock != static_cast<uint64_t>(INVALID_SOCKET)) {
+            CloseSocketSafe(Sock);
+        }
+        Terminate.store(true);
         return false;
     }
     if (Expected != -1 && Bytes != Expected) {
         debug(std::format("(TCP) Short recv detected, expected {} bytes, got {} bytes", Expected, Bytes));
-        Terminate = true;
+        Terminate.store(true);
         return false;
     }
     return true;
+}
+
+bool CheckBytes(int32_t Bytes, int32_t Expected) {
+    return CheckBytesForSock(Bytes, Expected, TCPSock.load());
 }
 void UUl(const std::string& R) {
     SetUlStatus("UlDisconnected: " + R);
@@ -58,19 +83,23 @@ std::mutex TCPSendMutex;
 void TCPSend(const std::string& Data, uint64_t Sock) {
     std::scoped_lock lock(TCPSendMutex);
 
-    if (Sock == -1) {
-        Terminate = true;
+    if (Sock == static_cast<uint64_t>(INVALID_SOCKET)) {
+        Terminate.store(true);
         UUl("Invalid Socket");
         return;
     }
+    if (Data.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max() - 4)) {
+        error("(TCP) Packet exceeds maximum frame size");
+        Terminate.store(true);
+        UUl("Packet too large");
+        return;
+    }
 
-    int32_t Size, Sent, Temp;
+    int32_t Size = static_cast<int32_t>(Data.size());
     std::string Send(4, 0);
-    Size = int32_t(Data.size());
-    memcpy(&Send[0], &Size, sizeof(Size));
+    std::memcpy(&Send[0], &Size, sizeof(Size));
     Send += Data;
-    // Do not use Size before this point for anything but the header
-    Sent = 0;
+    int32_t Sent = 0;
     Size += 4;
     do {
         if (size_t(Sent) >= Send.size()) {
@@ -78,8 +107,11 @@ void TCPSend(const std::string& Data, uint64_t Sock) {
             UUl("TCP Send OOB");
             return;
         }
-        Temp = send(Sock, &Send[Sent], Size - Sent, 0);
-        if (!CheckBytes(Temp)) {
+        int Temp = send(static_cast<SOCKET>(Sock), &Send[Sent], Size - Sent, 0);
+        if (Temp <= 0) {
+            debug("(TCP) send failed with error: " + std::to_string(WSAGetLastError()));
+            CloseSocketSafe(Sock);
+            Terminate.store(true);
             UUl("Socket Closed Code 2");
             return;
         }
@@ -106,26 +138,25 @@ int RecvWaitAll(SOCKET sockfd, char *buf, int len) {
 }
 
 std::string TCPRcv(SOCKET Sock) {
-    if (Sock == -1) {
-        Terminate = true;
+    if (Sock == INVALID_SOCKET) {
+        Terminate.store(true);
         UUl("Invalid Socket");
         return "";
     }
-    int32_t Header;
-    int Temp;
+    int32_t Header = 0;
     std::vector<char> Data(sizeof(Header));
-    Temp = RecvWaitAll(Sock, Data.data(), sizeof(Header));
-    if (!CheckBytes(Temp, sizeof(Header))) {
+    int Temp = RecvWaitAll(Sock, Data.data(), sizeof(Header));
+    if (!CheckBytesForSock(Temp, sizeof(Header), static_cast<uint64_t>(Sock))) {
         UUl("Socket Closed Code 3");
         return "";
     }
-    memcpy(&Header, Data.data(), sizeof(Header));
+    std::memcpy(&Header, Data.data(), sizeof(Header));
 
     constexpr int32_t kMaxTcpPacketSize = 100 * 1024 * 1024; // 100 MB
     if (Header < 0 || Header > kMaxTcpPacketSize) {
         error("(TCP) Invalid packet header size: " + std::to_string(Header));
-        KillSocket(TCPSock);
-        Terminate = true;
+        CloseSocketSafe(static_cast<uint64_t>(Sock));
+        Terminate.store(true);
         UUl("Invalid packet size");
         return "";
     }
@@ -133,30 +164,28 @@ std::string TCPRcv(SOCKET Sock) {
         return "";
     }
 
-    Data.resize(Header, 0);
+    Data.resize(static_cast<size_t>(Header), 0);
     Temp = RecvWaitAll(Sock, Data.data(), Header);
-    if (!CheckBytes(Temp, Header)) {
+    if (!CheckBytesForSock(Temp, Header, static_cast<uint64_t>(Sock))) {
         UUl("Socket Closed Code 5");
         return "";
     }
 
-    std::string Ret(Data.data(), Header);
+    std::string Ret(Data.data(), static_cast<size_t>(Header));
 
     if (Ret.substr(0, 4) == "ABG:") {
         auto substr = Ret.substr(4);
         try {
-            auto res = DeComp(std::span<char>(substr.data(), substr.size()));
+            auto res = DeComp(std::span<const char>(substr.data(), substr.size()));
             Ret = std::string(res.data(), res.size());
-        } catch (const std::runtime_error& err) {
-            // this happens e.g. when we're out of memory, or when we get incomplete data
+        } catch (const std::runtime_error&) {
             error("Decompression failed");
+            UUl("Decompression failed");
+            Terminate.store(true);
             return "";
         }
     }
 
-#ifdef DEBUG
-    // debug("Parsing from server -> " + std::to_string(Ret.size()));
-#endif
     if (!Ret.empty() && (Ret[0] == 'E' || Ret[0] == 'K'))
         UUl(Ret.substr(1));
     return Ret;
@@ -165,45 +194,72 @@ std::string TCPRcv(SOCKET Sock) {
 void TCPClientMain(const std::string& IP, int Port) {
     LastIP = IP;
     LastPort = Port;
-    SOCKADDR_IN ServerAddr;
+    SOCKADDR_IN ServerAddr {};
     int RetCode;
 #ifdef _WIN32
     WSADATA wsaData;
-    WSAStartup(514, &wsaData); // 2.2
+    WSAStartup(MAKEWORD(2, 2), &wsaData);
 #endif
-    TCPSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 
-    if (TCPSock == -1) {
-        printf("Client: socket failed! Error code: %d\n", WSAGetLastError());
+    if (s == INVALID_SOCKET) {
+        error("Client: socket failed! Error code: " + std::to_string(WSAGetLastError()));
         WSACleanup();
+        Terminate.store(true);
         return;
     }
 
     ServerAddr.sin_family = AF_INET;
-    ServerAddr.sin_port = htons(Port);
-    inet_pton(AF_INET, IP.c_str(), &ServerAddr.sin_addr);
-    RetCode = connect(TCPSock, (SOCKADDR*)&ServerAddr, sizeof(ServerAddr));
+    ServerAddr.sin_port = htons(static_cast<uint16_t>(Port));
+    if (inet_pton(AF_INET, IP.c_str(), &ServerAddr.sin_addr) != 1) {
+        SetUlStatus("UlConnection Failed!");
+        error("Client: invalid IPv4 address: " + IP);
+        KillSocket(s);
+        WSACleanup();
+        Terminate.store(true);
+        CoreSend("L");
+        return;
+    }
+    TCPSock.store(static_cast<uint64_t>(s));
+    RetCode = connect(s, (SOCKADDR*)&ServerAddr, sizeof(ServerAddr));
     if (RetCode != 0) {
         SetUlStatus("UlConnection Failed!");
         error("Client: connect failed! Error code: " + std::to_string(WSAGetLastError()));
-        KillSocket(TCPSock);
+        uint64_t dead = TCPSock.exchange(static_cast<uint64_t>(INVALID_SOCKET));
+        if (dead != static_cast<uint64_t>(INVALID_SOCKET)) {
+            KillSocket(dead);
+        }
         WSACleanup();
-        Terminate = true;
+        Terminate.store(true);
         CoreSend("L");
         return;
     }
     info("Connected!");
 
     char Code = 'C';
-    send(TCPSock, &Code, 1, 0);
-    SyncResources(TCPSock);
-    while (!Terminate) {
-        ServerParser(TCPRcv(TCPSock));
+    if (send(s, &Code, 1, 0) != 1) {
+        SetUlStatus("UlConnection Failed!");
+        error("Client: initial send failed! Error code: " + std::to_string(WSAGetLastError()));
+        uint64_t dead = TCPSock.exchange(static_cast<uint64_t>(INVALID_SOCKET));
+        if (dead != static_cast<uint64_t>(INVALID_SOCKET)) {
+            KillSocket(dead);
+        }
+        WSACleanup();
+        Terminate.store(true);
+        CoreSend("L");
+        return;
+    }
+    SyncResources(static_cast<uint64_t>(s));
+    while (!Terminate.load()) {
+        ServerParser(TCPRcv(s));
     }
     GameSend("T");
-    ////Game Send Terminate
-    if (KillSocket(TCPSock) != 0)
-        debug("(TCP) Cannot close socket. Error code: " + std::to_string(WSAGetLastError()));
+    uint64_t dead = TCPSock.exchange(static_cast<uint64_t>(INVALID_SOCKET));
+    if (dead != static_cast<uint64_t>(INVALID_SOCKET)) {
+        if (KillSocket(dead) != 0) {
+            debug("(TCP) Cannot close socket. Error code: " + std::to_string(WSAGetLastError()));
+        }
+    }
 
 #ifdef _WIN32
     if (WSACleanup() != 0)

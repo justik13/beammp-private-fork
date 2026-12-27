@@ -7,6 +7,7 @@
 #pragma once
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <locale>
@@ -21,14 +22,20 @@
 #include <vector>
 #include <array>
 #include <cerrno>
-#include <cstring>
 #include <stdexcept>
 #if defined(__linux__)
 #include <sys/socket.h>
 #include "linuxfixes.h"
 #else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #endif
 
 #ifdef _WIN32
@@ -36,13 +43,6 @@
 #define beammp_fs_char wchar_t
 #define beammp_wide(str) L##str
 #define beammp_stdout std::wcout
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
 #else
 #define beammp_fs_string std::string
 #define beammp_fs_char char
@@ -135,11 +135,24 @@ namespace Utils {
     inline std::map<std::string, std::variant<std::map<std::string, std::string>, std::string>> ParseINI(const std::string& contents) {
         std::map<std::string, std::variant<std::map<std::string, std::string>, std::string>> ini;
 
+        auto trimSpaces = [](std::string& s) {
+            size_t first = s.find_first_not_of(" \t");
+            if (first == std::string::npos) {
+                s.clear();
+                return;
+            }
+            size_t last = s.find_last_not_of(" \t");
+            s = s.substr(first, last - first + 1);
+        };
+
         std::string currentSection;
         auto sections = Split(contents, "\n");
 
         for (size_t i = 0; i < sections.size(); i++) {
             std::string line = sections[i];
+            while (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
             if (line.empty() || line[0] == ';' || line[0] == '#')
                 continue;
 
@@ -151,31 +164,39 @@ namespace Utils {
             };
 
             if (line[0] == '[') {
-                currentSection = line.substr(1, line.find(']') - 1);
+                size_t closePos = line.find(']');
+                if (closePos == std::string::npos) {
+                    invalidLineLog();
+                    continue;
+                }
+                currentSection = line.substr(1, closePos - 1);
+                trimSpaces(currentSection);
+                if (!currentSection.empty() && (!ini.contains(currentSection) || !std::holds_alternative<std::map<std::string, std::string>>(ini[currentSection]))) {
+                    ini[currentSection] = std::map<std::string, std::string> {};
+                }
             } else {
-                std::string key, value;
                 size_t pos = line.find('=');
-                if (pos != std::string::npos) {
-                    key = line.substr(0, pos);
-
-                    key = key.substr(0, key.find_last_not_of(" \t") + 1);
-
-                    value = line.substr(pos + 1);
-                    if (currentSection.empty()) {
-                        ini[key] = value;
-                    } else {
-                        std::get<std::map<std::string, std::string>>(ini[currentSection])[key] = value;
-                    }
-                } else {
+                if (pos == std::string::npos) {
+                    invalidLineLog();
+                    continue;
+                }
+                std::string key = line.substr(0, pos);
+                std::string value = line.substr(pos + 1);
+                trimSpaces(key);
+                trimSpaces(value);
+                if (key.empty()) {
                     invalidLineLog();
                     continue;
                 }
 
-                key.erase(key.find_last_not_of(" \t") + 1);
-                value.erase(0, value.find_first_not_of(" \t"));
-                value.erase(value.find_last_not_of(" \t") + 1);
-
-                std::get<std::map<std::string, std::string>>(ini[currentSection])[key] = value;
+                if (currentSection.empty()) {
+                    ini[key] = value;
+                } else {
+                    if (!ini.contains(currentSection) || !std::holds_alternative<std::map<std::string, std::string>>(ini[currentSection])) {
+                        ini[currentSection] = std::map<std::string, std::string> {};
+                    }
+                    std::get<std::map<std::string, std::string>>(ini[currentSection])[key] = value;
+                }
             }
         }
 
@@ -197,17 +218,54 @@ namespace Utils {
 
         return result;
     }
+    inline std::string FromWString(const std::wstring& w) {
+        if (w.empty()) return std::string();
+
+        int size_needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        if (size_needed <= 0) {
+            return "";
+        }
+
+        std::string result(static_cast<size_t>(size_needed), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), result.data(), size_needed, nullptr, nullptr);
+        return result;
+    }
+    inline std::wstring QuoteWinArg(const std::wstring& arg) {
+        if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+            return arg;
+        }
+        std::wstring out;
+        out.push_back(L'"');
+        size_t backslashes = 0;
+        for (wchar_t ch : arg) {
+            if (ch == L'\\') {
+                ++backslashes;
+            } else if (ch == L'"') {
+                out.append(backslashes * 2 + 1, L'\\');
+                out.push_back(L'"');
+                backslashes = 0;
+            } else {
+                out.append(backslashes, L'\\');
+                backslashes = 0;
+                out.push_back(ch);
+            }
+        }
+        out.append(backslashes * 2, L'\\');
+        out.push_back(L'"');
+        return out;
+    }
 #else
     inline std::string ToWString(const std::string& s) {
         return s;
     }
+    inline std::string FromWString(const std::string& s) {
+        return s;
+    }
 #endif
     inline std::string GetSha256HashReallyFastFile(const beammp_fs_string& filename) {
+        EVP_MD_CTX* mdctx = nullptr;
         try {
-            EVP_MD_CTX* mdctx;
-            const EVP_MD* md;
-            uint8_t sha256_value[EVP_MAX_MD_SIZE];
-            md = EVP_sha256();
+            const EVP_MD* md = EVP_sha256();
             if (md == nullptr) {
                 throw std::runtime_error("EVP_sha256() failed");
             }
@@ -217,58 +275,65 @@ namespace Utils {
                 throw std::runtime_error("EVP_MD_CTX_new() failed");
             }
             if (!EVP_DigestInit_ex2(mdctx, md, NULL)) {
-                EVP_MD_CTX_free(mdctx);
                 throw std::runtime_error("EVP_DigestInit_ex2() failed");
             }
 
+            std::error_code ec;
+            const uintmax_t rawFileSize = std::filesystem::file_size(filename, ec);
+            if (ec) {
+                throw std::runtime_error("file_size() failed: " + ec.message());
+            }
             std::ifstream stream(filename, std::ios::binary);
+            if (!stream.is_open()) {
+                throw std::runtime_error("failed to open file");
+            }
 
-            const size_t FileSize = std::filesystem::file_size(filename);
+            const size_t FileSize = static_cast<size_t>(rawFileSize);
             size_t Read = 0;
             std::vector<char> Data;
             while (Read < FileSize) {
-                Data.resize(size_t(std::min<size_t>(FileSize - Read, 4096)));
-                size_t RealDataSize = Data.size();
-                stream.read(Data.data(), std::streamsize(Data.size()));
-                if (stream.eof() || stream.fail()) {
-                    RealDataSize = size_t(stream.gcount());
-                }
-                Data.resize(RealDataSize);
+                Data.resize(std::min<size_t>(FileSize - Read, 4096));
+                stream.read(Data.data(), static_cast<std::streamsize>(Data.size()));
+                const size_t RealDataSize = static_cast<size_t>(stream.gcount());
                 if (RealDataSize == 0) {
                     break;
                 }
-                if (RealDataSize > 0 && !EVP_DigestUpdate(mdctx, Data.data(), Data.size())) {
-                    EVP_MD_CTX_free(mdctx);
+                if (!EVP_DigestUpdate(mdctx, Data.data(), RealDataSize)) {
                     throw std::runtime_error("EVP_DigestUpdate() failed");
                 }
                 Read += RealDataSize;
             }
+            if (stream.bad() || Read != FileSize) {
+                throw std::runtime_error("incomplete read of file");
+            }
+            uint8_t sha256_value[EVP_MAX_MD_SIZE];
             unsigned int sha256_len = 0;
             if (!EVP_DigestFinal_ex(mdctx, sha256_value, &sha256_len)) {
-                EVP_MD_CTX_free(mdctx);
                 throw std::runtime_error("EVP_DigestFinal_ex() failed");
             }
             EVP_MD_CTX_free(mdctx);
+            mdctx = nullptr;
 
             std::string result;
+            result.reserve(sha256_len * 2);
             for (size_t i = 0; i < sha256_len; i++) {
                 char buf[3];
-                sprintf(buf, "%02x", sha256_value[i]);
-                buf[2] = '\0';
+                std::snprintf(buf, sizeof(buf), "%02x", sha256_value[i]);
                 result += buf;
             }
             return result;
         } catch (const std::exception& e) {
+            if (mdctx != nullptr) {
+                EVP_MD_CTX_free(mdctx);
+            }
             error(beammp_wide("Sha256 hashing of '") + filename + beammp_wide("' failed: ") + ToWString(e.what()));
             return "";
         }
     }
     inline std::string GetSha256HashReallyFast(const std::string& text, const beammp_fs_string& filename) {
+        EVP_MD_CTX* mdctx = nullptr;
         try {
-            EVP_MD_CTX* mdctx;
-            const EVP_MD* md;
-            uint8_t sha256_value[EVP_MAX_MD_SIZE];
-            md = EVP_sha256();
+            const EVP_MD* md = EVP_sha256();
             if (md == nullptr) {
                 throw std::runtime_error("EVP_sha256() failed");
             }
@@ -278,31 +343,33 @@ namespace Utils {
                 throw std::runtime_error("EVP_MD_CTX_new() failed");
             }
             if (!EVP_DigestInit_ex2(mdctx, md, NULL)) {
-                EVP_MD_CTX_free(mdctx);
                 throw std::runtime_error("EVP_DigestInit_ex2() failed");
             }
 
             if (!EVP_DigestUpdate(mdctx, text.data(), text.size())) {
-                EVP_MD_CTX_free(mdctx);
                 throw std::runtime_error("EVP_DigestUpdate() failed");
             }
 
+            uint8_t sha256_value[EVP_MAX_MD_SIZE];
             unsigned int sha256_len = 0;
             if (!EVP_DigestFinal_ex(mdctx, sha256_value, &sha256_len)) {
-                EVP_MD_CTX_free(mdctx);
                 throw std::runtime_error("EVP_DigestFinal_ex() failed");
             }
             EVP_MD_CTX_free(mdctx);
+            mdctx = nullptr;
 
             std::string result;
+            result.reserve(sha256_len * 2);
             for (size_t i = 0; i < sha256_len; i++) {
                 char buf[3];
-                sprintf(buf, "%02x", sha256_value[i]);
-                buf[2] = '\0';
+                std::snprintf(buf, sizeof(buf), "%02x", sha256_value[i]);
                 result += buf;
             }
             return result;
         } catch (const std::exception& e) {
+            if (mdctx != nullptr) {
+                EVP_MD_CTX_free(mdctx);
+            }
             error(beammp_wide("Sha256 hashing of '") + filename + beammp_wide("' failed: ") + ToWString(e.what()));
             return "";
         }
@@ -311,13 +378,26 @@ namespace Utils {
     template<typename T>
     inline std::vector<char> PrependHeader(const T& data) {
         std::vector<char> size_buffer(4);
-        uint32_t len = data.size();
+        uint32_t len = static_cast<uint32_t>(data.size());
         std::memcpy(size_buffer.data(), &len, 4);
         std::vector<char> buffer;
         buffer.reserve(size_buffer.size() + data.size());
         buffer.insert(buffer.begin(), size_buffer.begin(), size_buffer.end());
         buffer.insert(buffer.end(), data.begin(), data.end());
         return buffer;
+    }
+
+    inline bool SendExact(SOCKET socket, const char* src, size_t totalBytes) {
+        size_t offset = 0;
+        while (offset < totalBytes) {
+            int chunk = static_cast<int>(std::min<size_t>(totalBytes - offset, 1024 * 1024));
+            int n = send(socket, src + offset, chunk, 0);
+            if (n <= 0) {
+                return false;
+            }
+            offset += static_cast<size_t>(n);
+        }
+        return true;
     }
 
     inline void RecvExact(SOCKET socket, char* dst, size_t totalBytes, const char* what) {
