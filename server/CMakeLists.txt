@@ -8,7 +8,7 @@ include(cmake/Vcpkg.cmake) # needs to happen before project()
 
 project(
     "BeamMP-Server" # replace this
-    VERSION 3.9.3
+    VERSION 3.9.4
 )
 
 include(cmake/StandardSettings.cmake)
@@ -87,10 +87,10 @@ set(PRJ_SOURCES
 
 find_package(Lua REQUIRED)
 
-set(SERVER_RELEASE_TAG "v1.1.5" CACHE STRING "Embedded server release tag")
+set(SERVER_RELEASE_TAG "v1.1.6" CACHE STRING "Embedded server release tag")
 string(REGEX REPLACE "^\"|\"$" "" SERVER_RELEASE_TAG "${SERVER_RELEASE_TAG}")
 if (SERVER_RELEASE_TAG STREQUAL "")
-    set(SERVER_RELEASE_TAG "v1.1.5")
+    set(SERVER_RELEASE_TAG "v1.1.6")
 endif()
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseTag.h.in"

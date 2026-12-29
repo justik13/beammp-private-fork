@@ -85,6 +85,8 @@ private:
         { "nettest", [this](const auto& a, const auto& b) { Command_NetTest(a, b); } },
     };
 
+    std::ofstream mLogFileStream;
+    std::mutex mLogFileStreamMtx;
     std::unique_ptr<Commandline> mCommandline { nullptr };
     std::vector<std::string> mCachedLuaHistory;
     std::vector<std::string> mCachedRegularHistory;
@@ -93,6 +95,4 @@ private:
     bool mFirstTime { true };
     std::string mStateId;
     const std::string mDefaultStateId = "BEAMMP_SERVER_CONSOLE";
-    std::ofstream mLogFileStream;
-    std::mutex mLogFileStreamMtx;
 };

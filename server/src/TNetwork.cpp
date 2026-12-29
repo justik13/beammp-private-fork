@@ -22,6 +22,7 @@
 #include "Env.h"
 #include "LuaAPI.h"
 #include "ReleaseTag.h"
+#include "SignalHandling.h"
 #include "TConnectionLimiter.h"
 #include "TLuaEngine.h"
 #include "TScopedTimer.h"
@@ -351,6 +352,7 @@ TNetwork::~TNetwork() {
 
 void TNetwork::ShutdownUDP() {
     Application::SetSubsystemStatus("UDPNetwork", Application::Status::ShuttingDown);
+#ifdef BEAMMP_WINDOWS
     {
         std::lock_guard<std::mutex> SendLock(mUDPSendMutex);
         boost::system::error_code ec;
@@ -359,11 +361,20 @@ void TNetwork::ShutdownUDP() {
             mUDPSock.close(ec);
         }
     }
+#endif
     if (mUDPThread.joinable()) {
         if (mUDPThread.get_id() == std::this_thread::get_id()) {
             mUDPThread.detach();
         } else {
             mUDPThread.join();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> SendLock(mUDPSendMutex);
+        boost::system::error_code ec;
+        if (mUDPSock.is_open()) {
+            mUDPSock.cancel(ec);
+            mUDPSock.close(ec);
         }
     }
     Application::SetSubsystemStatus("UDPNetwork", Application::Status::Shutdown);
@@ -376,11 +387,12 @@ void TNetwork::ShutdownTCP() {
         boost::system::error_code ec;
         if (mTCPAcceptor.is_open()) {
 #if defined(BEAMMP_LINUX) || defined(BEAMMP_APPLE)
-            // Wake blocking accept() on POSIX kernels where close() alone may not interrupt it.
+            // Wake blocking accept() on POSIX without closing the Boost.Asio acceptor concurrently.
             ::shutdown(mTCPAcceptor.native_handle(), SHUT_RDWR);
-#endif
+#else
             mTCPAcceptor.cancel(ec);
             mTCPAcceptor.close(ec);
+#endif
         }
     }
     if (mTCPThread.joinable()) {
@@ -389,6 +401,35 @@ void TNetwork::ShutdownTCP() {
         } else {
             mTCPThread.join();
         }
+    }
+    {
+        std::lock_guard<std::mutex> AcceptorLock(mTCPAcceptorMutex);
+        boost::system::error_code ec;
+        if (mTCPAcceptor.is_open()) {
+            mTCPAcceptor.cancel(ec);
+            mTCPAcceptor.close(ec);
+        }
+    }
+    // Cancel all in-flight pre-auth sockets and clients so detached Identify threads exit promptly.
+    std::vector<std::shared_ptr<TClient>> preAuthClients;
+    {
+        std::lock_guard<std::mutex> preLock(mPreAuthMutex);
+        for (auto* sock : mPreAuthSockets) {
+            if (sock != nullptr && sock->is_open()) {
+                boost::system::error_code ec;
+                sock->cancel(ec);
+                sock->shutdown(socket_base::shutdown_both, ec);
+            }
+        }
+        for (auto& wp : mPreAuthClients) {
+            if (auto sp = wp.lock()) {
+                preAuthClients.push_back(std::move(sp));
+            }
+        }
+        mPreAuthClients.clear();
+    }
+    for (auto& client : preAuthClients) {
+        DisconnectClient(*client, "Server shutting down");
     }
     {
         std::unique_lock<std::mutex> Lock(mIdentifyDoneMutex);
@@ -407,7 +448,7 @@ void TNetwork::UDPServerMain() {
 
     if (ec) {
         beammp_errorf("Failed to parse IP: {}", ec.message());
-        Application::GracefullyShutdown();
+        Application::RequestGracefulShutdown();
         return;
     }
 
@@ -423,7 +464,7 @@ void TNetwork::UDPServerMain() {
     if (ec) {
         beammp_error("open() failed: " + ec.message());
         std::this_thread::sleep_for(std::chrono::seconds(5));
-        Application::GracefullyShutdown();
+        Application::RequestGracefulShutdown();
         return;
     }
     {
@@ -465,7 +506,7 @@ void TNetwork::UDPServerMain() {
     if (ec) {
         beammp_error("bind() failed: " + ec.message());
         std::this_thread::sleep_for(std::chrono::seconds(5));
-        Application::GracefullyShutdown();
+        Application::RequestGracefulShutdown();
         return;
     }
     Application::SetSubsystemStatus("UDPNetwork", Application::Status::Good);
@@ -556,7 +597,7 @@ void TNetwork::TCPServerMain() {
     }
     if (ec) {
         beammp_errorf("Failed to open TCP acceptor: {}", ec.message());
-        Application::GracefullyShutdown();
+        Application::RequestGracefulShutdown();
         return;
     }
     {
@@ -610,7 +651,7 @@ void TNetwork::TCPServerMain() {
         }
         beammp_errorf("bind()/listen() failed on {}:{}: {}",
             ListenEp.address().to_string(), static_cast<uint16_t>(ListenEp.port()), ec.message());
-        Application::GracefullyShutdown();
+        Application::RequestGracefulShutdown();
         return;
     }
     Application::SetSubsystemStatus("TCPNetwork", Application::Status::Good);
@@ -703,8 +744,24 @@ void TNetwork::Identify(TConnection&& RawConnection, TConnectionLimiter::TGuard&
         return;
     }
     char Code;
-
-    boost::system::error_code ec = ReadWithTimeout(RawConnection, &Code, 1, std::chrono::seconds(READ_TIMEOUT_S));
+    boost::system::error_code ec;
+    {
+        struct PreAuthSockGuard {
+            TNetwork& Net;
+            boost::asio::ip::tcp::socket* Sock;
+            PreAuthSockGuard(TNetwork& n, boost::asio::ip::tcp::socket* s)
+                : Net(n)
+                , Sock(s) {
+                std::lock_guard<std::mutex> lock(Net.mPreAuthMutex);
+                Net.mPreAuthSockets.insert(Sock);
+            }
+            ~PreAuthSockGuard() {
+                std::lock_guard<std::mutex> lock(Net.mPreAuthMutex);
+                Net.mPreAuthSockets.erase(Sock);
+            }
+        } preAuthGuard { *this, &RawConnection.Socket };
+        ec = ReadWithTimeout(RawConnection, &Code, 1, std::chrono::seconds(READ_TIMEOUT_S));
+    }
     if (ec) {
         // TODO: is this right?!
         beammp_debug("Error occured reading code");
@@ -744,6 +801,14 @@ void TNetwork::Identify(TConnection&& RawConnection, TConnectionLimiter::TGuard&
 
 std::shared_ptr<TClient> TNetwork::Authentication(TConnection&& RawConnection) {
     auto Client = CreateClient(std::move(RawConnection.Socket));
+    {
+        std::lock_guard<std::mutex> preLock(mPreAuthMutex);
+        mPreAuthClients.erase(
+            std::remove_if(mPreAuthClients.begin(), mPreAuthClients.end(),
+                [](const std::weak_ptr<TClient>& wp) { return wp.expired(); }),
+            mPreAuthClients.end());
+        mPreAuthClients.push_back(Client);
+    }
     std::string ip;
     const auto addr = RawConnection.SockAddr.address();
     const bool isV4MappedV6 = addr.is_v6() && addr.to_v6().is_v4_mapped();
@@ -1302,7 +1367,11 @@ static boost::system::error_code ReadSocketWithTimeout(
         std::mutex TimerMutex;
         asio::steady_timer Timer;
         std::promise<std::pair<error_code, std::size_t>> Promise;
-        std::atomic_bool Completed { false };
+        std::atomic<int> PendingOps { 1 };
+        std::atomic_bool ReadDone { false };
+        std::atomic_bool TimedOut { false };
+        error_code ReadEc {};
+        std::size_t BytesRead { 0 };
     };
 
     auto State = std::make_shared<TTimeoutState>(Socket.get_executor());
@@ -1312,28 +1381,40 @@ static boost::system::error_code ReadSocketWithTimeout(
         Socket,
         asio::buffer(Buffer, Length),
         [State](error_code ec, std::size_t n) {
-            if (!State->Completed.exchange(true)) {
-                {
-                    std::lock_guard<std::mutex> TimerLock(State->TimerMutex);
-                    State->Timer.cancel();
+            {
+                std::lock_guard<std::mutex> TimerLock(State->TimerMutex);
+                State->ReadDone.store(true, std::memory_order_release);
+                if (ec == asio::error::operation_aborted && State->TimedOut.load(std::memory_order_acquire)) {
+                    State->ReadEc = asio::error::timed_out;
+                    State->BytesRead = 0;
+                } else {
+                    State->ReadEc = ec;
+                    State->BytesRead = n;
                 }
-                State->Promise.set_value({ ec, n });
+                State->Timer.cancel();
+            }
+            if (State->PendingOps.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                State->Promise.set_value({ State->ReadEc, State->BytesRead });
             }
         });
 
     {
         std::lock_guard<std::mutex> TimerLock(State->TimerMutex);
-        if (!State->Completed.load(std::memory_order_acquire)) {
+        if (!State->ReadDone.load(std::memory_order_acquire)) {
+            State->PendingOps.fetch_add(1, std::memory_order_acq_rel);
             State->Timer.expires_after(Timeout);
             State->Timer.async_wait(
                 [State, &Socket](error_code ec) {
-                    if (ec == asio::error::operation_aborted)
-                        return;
-
-                    if (!State->Completed.exchange(true)) {
-                        error_code IgnoredEc;
-                        Socket.cancel(IgnoredEc);
-                        State->Promise.set_value({ asio::error::timed_out, 0 });
+                    if (ec != asio::error::operation_aborted) {
+                        std::lock_guard<std::mutex> InnerLock(State->TimerMutex);
+                        if (!State->ReadDone.load(std::memory_order_acquire)) {
+                            State->TimedOut.store(true, std::memory_order_release);
+                            error_code IgnoredEc;
+                            Socket.cancel(IgnoredEc);
+                        }
+                    }
+                    if (State->PendingOps.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        State->Promise.set_value({ State->ReadEc, State->BytesRead });
                     }
                 });
         }
@@ -1709,10 +1790,15 @@ void TNetwork::SendFileToClient(TClient& c, size_t Size, const std::string& Name
         // native handle, needed in order to make native syscalls with it
         int socket = c.GetTCPSock().native_handle();
         while (TotalSent < ToSendTotal) {
+            if (c.IsDisconnected() || Application::IsShuttingDown()) {
+                failReason = "Download aborted during disconnect/shutdown";
+                break;
+            }
             off_t SysOffset = off_t(TotalSent);
             const ssize_t SentNow = sendfile(socket, fd, &SysOffset, ToSendTotal - TotalSent);
             if (SentNow > 0) {
                 TotalSent += size_t(SentNow);
+                c.UpdatePingTime();
                 continue;
             }
             if (SentNow == 0) {
@@ -1729,6 +1815,10 @@ void TNetwork::SendFileToClient(TClient& c, size_t Size, const std::string& Name
                 || errno == EWOULDBLOCK
 #endif
             ) {
+                if (c.IsDisconnected() || Application::IsShuttingDown()) {
+                    failReason = "Download aborted during disconnect/shutdown";
+                    break;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }

@@ -1,4 +1,4 @@
-# BeamMP Private Fork — Wire Protocol (`fork-1`, v1.1.5)
+# BeamMP Private Fork — Wire Protocol (`fork-1`, v1.1.6)
 
 Concise specification of the custom protocol extensions and wire formats implemented in this repository. All offsets, sizes, and field names match the actual source code.
 
@@ -33,7 +33,7 @@ BeamNG.drive Lua (Windows)
 
 ## 2. `fork-1` Auth Handshake, Version Check & Rate Limit
 
-Server CMake embeds `SERVER_RELEASE_TAG` (default `"v1.1.5"`) and `FORK_PROTOCOL_VERSION` (`"fork-1"`) via `server/cmake/ReleaseTag.h.in` -> `generated/ReleaseTag.h`. `--version` prints:
+Server CMake embeds `SERVER_RELEASE_TAG` (default `"v1.1.6"`) and `FORK_PROTOCOL_VERSION` (`"fork-1"`) via `server/cmake/ReleaseTag.h.in` -> `generated/ReleaseTag.h`. `--version` prints:
 
 ```text
 BeamMP-Server v3.9.4 (<SERVER_RELEASE_TAG>, proto fork-1)
@@ -76,7 +76,7 @@ TCP framing is unchanged (`[int32_t LE payload_len][payload_bytes]`) after step 
 
 ## 3. `'Zb'` 84-Byte Binary Vehicle Telemetry (UDP)
 
-Defined identically in `server/include/BinaryPosPacket.h` and `client/lua/ge/extensions/positionGE.lua` (`#pragma pack(push, 1)`, little-endian, `sizeof == 84`). `'Zb'` is **unconditional** (the legacy `'Zp'` / `useBinaryPos = false` fallback has been removed). Outbound rate is controlled by `positionSyncHz` (default `60` Hz, clamped to `20..100` Hz in `MPUpdatesGE.lua`). Server rejects non-finite `'Zb'` fields and caps per-client position/sequence tracking maps (existing car or `<= 64` entries), zeroing `kind`/`generation`/`ownerId` when no server meta is set.
+Defined identically in `server/include/BinaryPosPacket.h` and `client/lua/ge/extensions/positionGE.lua` (`#pragma pack(push, 1)`, little-endian, `sizeof == 84`). Client outbound telemetry uses `'Zb'` unconditionally (legacy `'Zp'` fallback is still accepted on the server for compatibility). Outbound rate is controlled by `positionSyncHz` (default `60` Hz, clamped to `20..100` Hz in `MPUpdatesGE.lua`). Server rejects non-finite `'Zb'` fields and caps per-client position/sequence tracking maps (existing car or `<= 64` entries), zeroing `kind`/`generation` and setting `ownerId = 0xFFFF` when no server meta is set.
 
 | Offset | Size | Type | Field | Notes |
 | --- | --- | --- | --- | --- |
@@ -116,13 +116,13 @@ Defined identically in `server/include/BinaryPosPacket.h` and `client/lua/ge/ext
 
 Because `'Zb'` is unconditional, `MPInputsVE.lua` always omits `steering`/`throttle`/`brake`/`parkingbrake`/`clutch` (`s/t/b/p/c`) from reliable TCP `'Vi'` updates because they ride inline in `'Zb'`.
 
-### 4-Slot Adaptive Jitter Buffer (`positionGE.lua`)
+### 8-Slot Adaptive Jitter Buffer (`positionGE.lua`)
 
 - Inbound `'Zb'` packets track RFC-style transit jitter (`jitterMs += (|Δtransit| - jitterMs) / 16`, capped Δ < `500` ms).
 - `targetBufMs = clamp(jitterMs * 1.5, 0, 45)`.
-- If `targetBufMs <= 1.5` ms (or on `teleport` / `generation` change / stream reset), packets deliver immediately to `positionVE.lua`.
-- Otherwise, packets enter a **4-slot ring buffer** (`st.ring`) and drain in `onPreRender` once `(nowMs() - arrMs) >= targetBufMs`. When full (`count >= 4`), the oldest slot is flushed immediately to `positionVE.lua` instead of being dropped.
-- `positionVE.lua` clamps prediction to `[-0.10, 0.18]` s (`maxPredictBack` / `maxPredictAhead`), damps the quadratic acceleration term by `1 / (1 + |rvel| * 1.5)`, uses a `0.35s` `packetTimeout`, and runs a time-based reset settle (`0.12s` forced reset teleport, soft-correction gate `timeSinceReset >= 0.12 and framesSinceReset >= 2`). `MPVehicleGE.lua` throttles server reset events with a `0.05s` window.
+- If `targetBufMs <= 1.5` ms (or on `teleport` / `generation` change / stream reset), packets deliver immediately to `positionVE.lua` with `playoutDelayMs = 0`.
+- Otherwise, packets enter an **8-slot ring buffer** (`st.ring`) and drain in `onPreRender` once `(nowMs() - arrMs) >= targetBufMs`, delivering only the freshest due snapshot to the single-slot mailbox with `playoutServerMs = getServerTimeMs() - targetBufMs` so jitter-buffer wait does not inflate `directPredict`. When full (`count >= 8`), the oldest slot is flushed immediately instead of being dropped.
+- `positionVE.lua` normalizes inbound quaternions, computes `acc`/`racc` from unscaled raw velocities (zeroing on first packet / discontinuities), clamps prediction to `[-0.10, 0.18]` s (`maxPredictBack` / `maxPredictAhead`), damps the quadratic acceleration term by `1 / (1 + |rvel| * 1.5)`, uses a `0.35s` `packetTimeout`, and runs a time-based reset settle (`0.12s` forced reset teleport, soft-correction gate `timeSinceReset >= 0.12 and framesSinceReset >= 2`). `MPVehicleGE.lua` throttles server reset events with a `0.05s` window and triggers `positionGE.markTeleport` on local resets and `positionGE.clearVehicle` on destruction.
 
 ---
 
@@ -193,6 +193,6 @@ Server validation (`IsValidExternalManifestEntry` in `server/src/TResourceManage
 
 - Server `SendFile` requires the requested filename to exist in `mResourceManager.GetMods()` (case-insensitive match on Windows, exact on Linux) and **rejects** missing or `protected == true` entries (blocking `mods.json` download and Windows case-sensitivity bypass).
 - Before sending, the server verifies `fs::is_regular_file` and that `fs::weakly_canonical(fullPath)` stays strictly inside `fs::weakly_canonical(clientDir)` (blocking symlinks and path traversal). Windows `SendFileToClient` uses a `1 MiB` chunk split; Linux disconnects cleanly if `open()` fails after sending `"AG"`.
-- When sending the mod list to clients, the server emits `{ file_name, file_size, hash_algorithm: "sha256", hash, protected: true }`. On the launcher (`launcher/src/Network/Resources.cpp`), `ParseModInfosFromPacket` validates JSON types, `0 < file_size <= 2 GiB`, 64-char hex `hash`, case-insensitive `.zip`, and plain filenames. Protected mods are verified locally in `CachingDirectory` (`./Resources` by default) by SHA-256; if missing or mismatched, the launcher reports the exact filename, folder path, and expected `sha256` prefix (`8` hex chars). Auto-downloaded mods write to `.tmp` and rename atomically on completion.
-- **Launcher updater transport & rollback:** `HTTP::Get` enforces HTTPS-only URLs and redirects (`CURLOPT_MAXREDIRS = 5`), caps responses at `64 MiB`, and wraps `thread_local CURL*` in RAII. Update asset URLs must start with `https://github.com/`, `https://objects.githubusercontent.com/`, or `https://release-assets.githubusercontent.com/`. During swap, `BeamMP.zip` is backed up to `BeamMP.zip.bak` and restored if replacing `BeamMP-Launcher.exe` fails, temporary exe files are deleted on failure, and `gUpdateSwapMutex` blocks `ExitProcess(0)` until any active swap finishes.
-- **Single-exe client mod bootstrap (`v1.1.3`–`v1.1.5`):** If `BeamMP.zip` is missing next to `BeamMP-Launcher.exe`, `EnsureClientModZip()` downloads it from `https://github.com/<UpdateRepo>/releases/download/<LAUNCHER_RELEASE_TAG>/BeamMP.zip` (falling back once to `releases/latest/download/BeamMP.zip`), validates the `PK` header and size (`> 100` B), writes atomically via `BeamMP.zip.boot.tmp` under `gClientZipMutex -> gUpdateSwapMutex` (skipping if already present), and runs on startup (quietly on error) and before `PreGame()` (failing launch with a UI error if neither local nor game `mods/multiplayer/BeamMP.zip` exists). In `v1.1.4`, `Gui.cpp` loads `0x2010–0x2027` punctuation glyphs and `UUl()` surfaces non-empty disconnect reasons in the launcher UI. In `v1.1.5`, `positionGE.lua` eliminates all FFI pointer arithmetic via the packed `TimeSyncReqPacket` struct (`11` B) and `ffi.copy(recvPkt, "Z" .. rawData, PKT_SIZE)` for full BeamNG `0.41` LuaJIT compatibility.
+- When sending the mod list to clients, the server emits `{ file_name, file_size, hash_algorithm: "sha256", hash, protected: true }`. On the launcher (`launcher/src/Network/Resources.cpp`), `ParseModInfosFromPacket` validates JSON types, `file_size > 0` (`<= 2 GiB` for auto-downloaded mods; unlimited for `protected: true` external mods), 64-char hex `hash`, case-insensitive `.zip` (rejecting `beammp.zip`), and plain filenames. Protected mods are verified locally in `CachingDirectory` (`./Resources` by default) by SHA-256 (1 MiB read buffer); if missing or mismatched, the launcher reports the exact filename, folder path, and expected `sha256` prefix (`8` hex chars). Already-matching files in `mods/multiplayer/` are skipped without overwriting. Auto-downloaded mods write to `.tmp` and rename atomically on completion.
+- **Launcher updater transport, integrity & rollback (`v1.1.6`):** `HTTP::Get` enforces HTTPS-only URLs and redirects (`CURLOPT_MAXREDIRS = 5`), validates `CURLINFO_EFFECTIVE_URL` stays on trusted GitHub hosts, caps responses at `64 MiB`, and wraps `thread_local CURL*` in RAII. Releases publish `SHA256SUMS.txt`, and both `RunPrivateUpdateDownload()` and `EnsureClientModZip()` verify SHA-256 digests when present. During swap, `BeamMP.zip` is backed up to `BeamMP.zip.bak` and restored (or deleted if newly created) if replacing `BeamMP-Launcher.exe` fails, `URelaunch()` exits cleanly via `ExitProcess(0)`, and Connect/Bookmark buttons are disabled while downloading.
+- **Single-exe client mod bootstrap (`v1.1.3`–`v1.1.6`):** If `BeamMP.zip` is missing next to `BeamMP-Launcher.exe`, `EnsureClientModZip()` downloads it from `https://github.com/<UpdateRepo>/releases/download/<LAUNCHER_RELEASE_TAG>/BeamMP.zip` (falling back once to `releases/latest/download/BeamMP.zip`), validates `PK` header, size (`> 100` B), and `SHA256SUMS.txt`, writes atomically via `BeamMP.zip.boot.tmp` under `gClientZipMutex -> gUpdateSwapMutex`, and installs atomically into `mods/multiplayer/BeamMP.zip` before launching BeamNG. `UUl()` only surfaces `'K'` kick/auth/mod errors in the launcher UI (not in-session `'E'` plugin events). Server UDP `"ABG:"` decompression is capped at `64 KiB`, and launcher UDP reception validates `FromServer == ToServer` and allowed UDP opcodes.

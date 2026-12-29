@@ -204,7 +204,8 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
     if (udp && Packet.size() >= ABG.size() && std::equal(Packet.begin(), Packet.begin() + ABG.size(), ABG.begin(), ABG.end())) {
         Packet.erase(Packet.begin(), Packet.begin() + ABG.size());
         try {
-            Packet = DeComp(Packet);
+            constexpr size_t kMaxUdpDecompressedBytes = 64 * 1024;
+            Packet = DeComp(Packet, kMaxUdpDecompressedBytes);
         } catch (const InvalidDataError& ) {
             if (auto LockedClient = Client.lock()) {
                 beammp_errorf("Failed to decompress packet from client {}. The client sent invalid data and will now be disconnected.", LockedClient->GetID());
@@ -291,10 +292,7 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
         }
         return;
     case 'p':
-        if (!Network.Respond(*LockedClient, StringToVector("p"), false)) {
-            // failed to send
-            Network.DisconnectClient(*LockedClient, "Failed to send ping");
-        } else {
+        if (Network.Respond(*LockedClient, StringToVector("p"), false)) {
             Network.UpdatePlayer(*LockedClient);
         }
         return;
@@ -364,6 +362,9 @@ void TServer::GlobalParser(const std::weak_ptr<TClient>& Client, std::vector<uin
         HandleEvent(*LockedClient, std::string(reinterpret_cast<const char*>(Packet.data()), Packet.size()));
         return;
     case 'N':
+        if (Packet.size() > 64 * 1024) {
+            return;
+        }
         Network.SendToAll(LockedClient.get(), Packet, false, true);
         return;
     case 'Z': { // position packet
@@ -820,40 +821,32 @@ TEST_CASE("BinaryPosPacket layout and roundtrip") {
     CHECK_EQ(dst.senderRttMs, 45u);
 }
 
-TEST_CASE("AcceptPositionSeq ordering, wraparound, and teleport") {
-    auto shouldAccept = [](std::optional<uint32_t>& last, uint32_t seq, bool forceAccept) {
-        if (forceAccept || !last.has_value() || seq == 0) {
-            last = seq;
-            return true;
-        }
-        const int32_t diff = static_cast<int32_t>(seq - *last);
-        if (diff > 0) {
-            last = seq;
-            return true;
-        }
-        return false;
-    };
+TEST_CASE("TClient::AcceptPositionSeq ordering, wraparound, teleport, and map cap") {
+    boost::asio::io_context ioCtx;
+    TClient client(boost::asio::ip::tcp::socket(ioCtx));
 
-    std::optional<uint32_t> last;
-    CHECK(shouldAccept(last, 10, false));
-    CHECK_EQ(*last, 10u);
-    CHECK_FALSE(shouldAccept(last, 10, false)); // duplicate
-    CHECK_FALSE(shouldAccept(last, 9, false));  // out-of-order stale
-    CHECK(shouldAccept(last, 11, false));
-    CHECK_EQ(*last, 11u);
+    CHECK(client.AcceptPositionSeq(0, 10u, false));
+    CHECK_FALSE(client.AcceptPositionSeq(0, 10u, false)); // duplicate
+    CHECK_FALSE(client.AcceptPositionSeq(0, 9u, false));  // out-of-order stale
+    CHECK(client.AcceptPositionSeq(0, 11u, false));
 
     // uint32 wraparound
-    last = 0xFFFFFFFEu;
-    CHECK(shouldAccept(last, 0xFFFFFFFFu, false));
-    CHECK(shouldAccept(last, 1u, false));
-    CHECK_EQ(*last, 1u);
+    CHECK(client.AcceptPositionSeq(0, 0xFFFFFFFEu, true));
+    CHECK(client.AcceptPositionSeq(0, 0xFFFFFFFFu, false));
+    CHECK(client.AcceptPositionSeq(0, 1u, false));
+    CHECK_FALSE(client.AcceptPositionSeq(0, 0xFFFFFFFFu, false));
 
     // teleport forces accept and updates last
-    CHECK(shouldAccept(last, 500u, true));
-    CHECK_EQ(*last, 500u);
-    CHECK_FALSE(shouldAccept(last, 499u, false));
-    CHECK(shouldAccept(last, 501u, false));
-    CHECK(shouldAccept(last, 2u, true)); // teleport reset to smaller seq
-    CHECK_EQ(*last, 2u);
-    CHECK(shouldAccept(last, 3u, false));
+    CHECK(client.AcceptPositionSeq(0, 500u, true));
+    CHECK_FALSE(client.AcceptPositionSeq(0, 499u, false));
+    CHECK(client.AcceptPositionSeq(0, 501u, false));
+    CHECK(client.AcceptPositionSeq(0, 2u, true)); // teleport reset to smaller seq
+    CHECK(client.AcceptPositionSeq(0, 3u, false));
+
+    // 64-entry map cap for untracked VIDs
+    for (int vid = 1; vid < 64; ++vid) {
+        CHECK(client.AcceptPositionSeq(vid, 1u, false));
+    }
+    CHECK_FALSE(client.AcceptPositionSeq(64, 1u, false)); // 65th untracked VID rejected
+    CHECK(client.AcceptPositionSeq(0, 4u, false));        // existing entry still accepted
 }

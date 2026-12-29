@@ -410,7 +410,7 @@ struct ModInfo {
                     modInfo.Protected = entry["protected"].get<bool>();
                 }
 
-                if (modInfo.FileSize == 0 || modInfo.FileSize > kMaxModFileSize) {
+                if (modInfo.FileSize == 0 || (!modInfo.Protected && modInfo.FileSize > kMaxModFileSize)) {
                     return std::nullopt;
                 }
                 if (!IsHex64AndLower(modInfo.Hash)) {
@@ -428,7 +428,7 @@ struct ModInfo {
                 for (char& ch : lowerName) {
                     ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
                 }
-                if (lowerName.size() <= 4 || lowerName.substr(lowerName.size() - 4) != ".zip") {
+                if (lowerName.size() <= 4 || lowerName.substr(lowerName.size() - 4) != ".zip" || lowerName == "beammp.zip") {
                     return std::nullopt;
                 }
 
@@ -610,22 +610,26 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
 #endif
                 debug("Mod name: " + modname);
                 auto name = mpDir / fs::path(Utils::ToWString(modname));
-                fs::path tmp_name = name;
-                tmp_name += ".tmp";
+                if (!fs::exists(name) || Utils::GetSha256HashReallyFastFile(name.native()) != ModInfoIter->Hash) {
+                    fs::path tmp_name = name;
+                    tmp_name += ".tmp";
 
-                fs::copy_file(PathToSaveTo, tmp_name, fs::copy_options::overwrite_existing);
-                std::error_code renEc;
-                fs::rename(tmp_name, name, renEc);
-                if (renEc) {
-                    std::error_code rmEc;
-                    fs::remove(tmp_name, rmEc);
-                    throw std::runtime_error(renEc.message());
+                    fs::copy_file(PathToSaveTo, tmp_name, fs::copy_options::overwrite_existing);
+                    std::error_code renEc;
+                    fs::rename(tmp_name, name, renEc);
+                    if (renEc) {
+                        std::error_code rmEc;
+                        fs::remove(tmp_name, rmEc);
+                        throw std::runtime_error(renEc.message());
+                    }
                 }
                 UpdateModUsage(FileName);
             } catch (const std::exception& e) {
-                error("Failed copy to the mods folder! " + std::string(e.what()));
+                std::string msg = "Failed copy to the mods folder! " + std::string(e.what());
+                error(msg);
+                UUl(msg);
                 Terminate.store(true);
-                continue;
+                return;
             }
             WaitForConfirm();
             continue;
@@ -649,23 +653,27 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
 
                 debug("Mod name: " + modname);
                 auto name = mpDir / fs::path(Utils::ToWString(modname));
-                fs::path tmp_name = name;
-                tmp_name += ".tmp";
+                if (!fs::exists(name) || Utils::GetSha256HashReallyFastFile(name.native()) != ModInfoIter->Hash) {
+                    fs::path tmp_name = name;
+                    tmp_name += ".tmp";
 
-                fs::copy_file(OldCachedPath, tmp_name, fs::copy_options::overwrite_existing);
-                std::error_code renEc;
-                fs::rename(tmp_name, name, renEc);
-                if (renEc) {
-                    std::error_code rmEc;
-                    fs::remove(tmp_name, rmEc);
-                    throw std::runtime_error(renEc.message());
+                    fs::copy_file(OldCachedPath, tmp_name, fs::copy_options::overwrite_existing);
+                    std::error_code renEc;
+                    fs::rename(tmp_name, name, renEc);
+                    if (renEc) {
+                        std::error_code rmEc;
+                        fs::remove(tmp_name, rmEc);
+                        throw std::runtime_error(renEc.message());
+                    }
                 }
                 auto oldU8 = OldCachedPath.filename().u8string();
                 UpdateModUsage(std::string(oldU8.begin(), oldU8.end()));
             } catch (const std::exception& e) {
-                error("Failed copy to the mods folder! " + std::string(e.what()));
+                std::string msg = "Failed copy to the mods folder! " + std::string(e.what());
+                error(msg);
+                UUl(msg);
                 Terminate.store(true);
-                continue;
+                return;
             }
             WaitForConfirm();
             continue;
@@ -731,8 +739,9 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
                 std::error_code rmEc;
                 fs::remove(tmpDownload, rmEc);
                 error(beammp_wide("Failed to write temporary mod file '") + beammp_fs_string(tmpDownload.native()) + beammp_wide("'"));
+                UUl("Failed to write temporary mod file '" + FName + "'");
                 Terminate.store(true);
-                break;
+                return;
             }
             std::error_code sizeEc;
             const uintmax_t writtenSize = fs::file_size(tmpDownload, sizeEc);
@@ -740,16 +749,18 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
                 std::error_code rmEc;
                 fs::remove(tmpDownload, rmEc);
                 error(beammp_wide("Failed to write the entire file '") + beammp_fs_string(PathToSaveTo.native()) + beammp_wide("' correctly (file size mismatch)"));
+                UUl("Downloaded mod '" + FName + "' size mismatch");
                 Terminate.store(true);
-                break;
+                return;
             }
 
             if (Utils::GetSha256HashReallyFastFile(tmpDownload.native()) != ModInfoIter->Hash) {
                 std::error_code rmEc;
                 fs::remove(tmpDownload, rmEc);
                 error(beammp_wide("Failed to write or download the entire file '") + beammp_fs_string(PathToSaveTo.native()) + beammp_wide("' correctly (hash mismatch)"));
+                UUl("Downloaded mod '" + FName + "' hash mismatch");
                 Terminate.store(true);
-                break;
+                return;
             }
 
             std::error_code renEc;
@@ -758,8 +769,9 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
                 std::error_code rmEc;
                 fs::remove(tmpDownload, rmEc);
                 error(beammp_wide("Failed to finalize downloaded file '") + beammp_fs_string(PathToSaveTo.native()) + beammp_wide("': ") + Utils::ToWString(renEc.message()));
+                UUl("Failed to finalize downloaded mod '" + FName + "'");
                 Terminate.store(true);
-                break;
+                return;
             }
             downloadVerified = true;
         } while (!downloadVerified && !Terminate.load());
@@ -775,23 +787,27 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
             }
 #endif
             auto name = mpDir / fs::path(Utils::ToWString(FName));
-            auto tmp_name = name;
-            tmp_name += ".tmp";
+            if (!fs::exists(name) || Utils::GetSha256HashReallyFastFile(name.native()) != ModInfoIter->Hash) {
+                auto tmp_name = name;
+                tmp_name += ".tmp";
 
-            std::error_code ec;
-            fs::copy_file(PathToSaveTo, tmp_name, fs::copy_options::overwrite_existing, ec);
-            if (ec) {
-                error(beammp_wide("Error in copy_file during download of ") + beammp_fs_string(PathToSaveTo.native()) + beammp_wide(": ") + Utils::ToWString(ec.message()));
-                Terminate.store(true);
-                break;
-            }
-            fs::rename(tmp_name, name, ec);
-            if (ec) {
-                std::error_code rmEc;
-                fs::remove(tmp_name, rmEc);
-                error(beammp_wide("Error renaming downloaded mod to ") + beammp_fs_string(name.native()) + beammp_wide(": ") + Utils::ToWString(ec.message()));
-                Terminate.store(true);
-                break;
+                std::error_code ec;
+                fs::copy_file(PathToSaveTo, tmp_name, fs::copy_options::overwrite_existing, ec);
+                if (ec) {
+                    error(beammp_wide("Error in copy_file during download of ") + beammp_fs_string(PathToSaveTo.native()) + beammp_wide(": ") + Utils::ToWString(ec.message()));
+                    UUl("Failed to install downloaded mod '" + FName + "'");
+                    Terminate.store(true);
+                    return;
+                }
+                fs::rename(tmp_name, name, ec);
+                if (ec) {
+                    std::error_code rmEc;
+                    fs::remove(tmp_name, rmEc);
+                    error(beammp_wide("Error renaming downloaded mod to ") + beammp_fs_string(name.native()) + beammp_wide(": ") + Utils::ToWString(ec.message()));
+                    UUl("Failed to install downloaded mod '" + FName + "'");
+                    Terminate.store(true);
+                    return;
+                }
             }
             UpdateModUsage(FileName);
         }
@@ -802,7 +818,9 @@ void NewSyncResources(SOCKET Sock, const std::string& Mods, const std::vector<Mo
         TCPSend("Done", Sock);
         info("Done!");
     } else {
-        SetUlStatus("Ulstart");
+        if (GetUlStatus().rfind("UlDisconnected: ", 0) != 0) {
+            SetUlStatus("Ulstart");
+        }
         info("Connection Terminated!");
     }
 }

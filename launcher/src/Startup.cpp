@@ -18,7 +18,7 @@
 #include "ReleaseTag.h"
 #endif
 #ifndef LAUNCHER_RELEASE_TAG
-#define LAUNCHER_RELEASE_TAG "v1.1.5"
+#define LAUNCHER_RELEASE_TAG "v1.1.6"
 #endif
 #if defined(_WIN32)
 #include "Utils.h"
@@ -190,8 +190,9 @@ void URelaunch() {
     if (HWND con = GetConsoleWindow()) {
         ShowWindow(con, SW_HIDE);
     }
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    exit(0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    std::fflush(nullptr);
+    ExitProcess(0);
 }
 #elif defined(__linux__)
 void ReLaunch() {
@@ -213,8 +214,9 @@ void URelaunch() {
         error(std::string("execv() failed with: ") + strerror(errno) + ". Failed to relaunch");
         exit(1);
     }
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    exit(0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    std::fflush(nullptr);
+    ExitProcess(0);
 }
 #endif
 
@@ -252,28 +254,31 @@ static bool IsValidGithubRepoSlug(const std::string& repo) {
     return true;
 }
 
-static bool TryParseReleaseTag(const std::string& tag, std::array<uint32_t, 3>& out) {
+static bool TryParseReleaseTag(const std::string& tag, std::array<uint32_t, 3>& out, bool& isPrerelease) {
+    isPrerelease = false;
     if (tag.empty()) {
         return false;
     }
     size_t pos = (tag[0] == 'v' || tag[0] == 'V') ? 1 : 0;
     size_t dashPos = tag.find('-', pos);
-    std::string_view core = (dashPos == std::string::npos)
-        ? std::string_view(tag).substr(pos)
-        : std::string_view(tag).substr(pos, dashPos - pos);
+    std::string_view core;
+    if (dashPos == std::string::npos) {
+        core = std::string_view(tag).substr(pos);
+    } else {
+        core = std::string_view(tag).substr(pos, dashPos - pos);
+        isPrerelease = true;
+    }
     if (core.empty()) {
         return false;
     }
     size_t cur = 0;
     out = { 0, 0, 0 };
-    for (size_t i = 0; i < 3; ++i) {
+    size_t parts = 0;
+    while (cur <= core.size()) {
+        if (parts >= 3) {
+            return false;
+        }
         size_t dot = core.find('.', cur);
-        if (i < 2 && dot == std::string_view::npos) {
-            return false;
-        }
-        if (i == 2 && dot != std::string_view::npos) {
-            return false;
-        }
         std::string_view part = (dot == std::string_view::npos)
             ? core.substr(cur)
             : core.substr(cur, dot - cur);
@@ -285,12 +290,13 @@ static bool TryParseReleaseTag(const std::string& tag, std::array<uint32_t, 3>& 
         if (ec != std::errc {} || ptr != part.data() + part.size()) {
             return false;
         }
-        out[i] = val;
-        if (dot != std::string_view::npos) {
-            cur = dot + 1;
+        out[parts++] = val;
+        if (dot == std::string_view::npos) {
+            break;
         }
+        cur = dot + 1;
     }
-    return true;
+    return parts >= 2;
 }
 
 static bool IsSameOrNewerTag(const std::string& localTag, const std::string& latestTag) {
@@ -301,10 +307,74 @@ static bool IsSameOrNewerTag(const std::string& localTag, const std::string& lat
         return true;
     }
     std::array<uint32_t, 3> localVer {}, latestVer {};
-    if (TryParseReleaseTag(localTag, localVer) && TryParseReleaseTag(latestTag, latestVer)) {
-        return localVer >= latestVer;
+    bool localPre = false, latestPre = false;
+    if (TryParseReleaseTag(localTag, localVer, localPre) && TryParseReleaseTag(latestTag, latestVer, latestPre)) {
+        if (localVer != latestVer) {
+            return localVer > latestVer;
+        }
+        // Final release is newer than pre-release of the same version.
+        return !localPre && latestPre;
     }
     return false;
+}
+
+static std::string LookupSha256Sum(const std::string& sumsBody, const std::string& fileName) {
+    size_t pos = 0;
+    while (pos < sumsBody.size()) {
+        size_t end = sumsBody.find('\n', pos);
+        if (end == std::string::npos) {
+            end = sumsBody.size();
+        }
+        std::string_view line(sumsBody.data() + pos, end - pos);
+        pos = (end < sumsBody.size()) ? end + 1 : sumsBody.size();
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+            line.remove_suffix(1);
+        }
+        if (line.size() <= 65) {
+            continue;
+        }
+        std::string_view hashPart = line.substr(0, 64);
+        bool hexOk = true;
+        std::string lowerHash;
+        lowerHash.reserve(64);
+        for (char c : hashPart) {
+            unsigned char uc = static_cast<unsigned char>(c);
+            if (!std::isxdigit(uc)) {
+                hexOk = false;
+                break;
+            }
+            lowerHash.push_back(static_cast<char>(std::tolower(uc)));
+        }
+        if (!hexOk) {
+            continue;
+        }
+        size_t nameStart = 64;
+        while (nameStart < line.size() && (line[nameStart] == ' ' || line[nameStart] == '\t' || line[nameStart] == '*')) {
+            ++nameStart;
+        }
+        if (nameStart < line.size() && line.substr(nameStart) == fileName) {
+            return lowerHash;
+        }
+    }
+    return "";
+}
+
+static bool VerifyOptionalSha256(const std::string& bytes, const std::string& fileName, const std::string& sumsBody) {
+    if (sumsBody.empty()) {
+        return true;
+    }
+    const std::string expected = LookupSha256Sum(sumsBody, fileName);
+    if (expected.empty()) {
+        return true;
+    }
+    const std::string actual = Utils::GetSha256HashReallyFast(bytes, Utils::ToWString(fileName));
+    if (actual != expected) {
+        error("SHA-256 mismatch for " + fileName + " (expected " + expected.substr(0, 12) + "..., got "
+            + (actual.size() >= 12 ? actual.substr(0, 12) : actual) + "...)");
+        return false;
+    }
+    info("Verified SHA-256 for " + fileName + " (" + actual.substr(0, 12) + "...)");
+    return true;
 }
 
 static bool IsAllowedReleaseAssetUrl(const std::string& url) {
@@ -380,13 +450,27 @@ static bool EnsureClientModZip(bool notifyUiOnError) {
     };
 
     const std::string primaryUrl = "https://github.com/" + repo + "/releases/download/" + LAUNCHER_RELEASE_TAG + "/BeamMP.zip";
+    const std::string primarySumsUrl = "https://github.com/" + repo + "/releases/download/" + LAUNCHER_RELEASE_TAG + "/SHA256SUMS.txt";
     std::string zipBytes = HTTP::Get(primaryUrl, 120);
     bool validZip = (zipBytes.size() > 100 && zipBytes[0] == 'P' && zipBytes[1] == 'K');
+    if (validZip) {
+        std::string sumsBody = HTTP::Get(primarySumsUrl, 30);
+        if (!VerifyOptionalSha256(zipBytes, "BeamMP.zip", sumsBody)) {
+            validZip = false;
+        }
+    }
     if (!validZip) {
         const std::string fallbackUrl = "https://github.com/" + repo + "/releases/latest/download/BeamMP.zip";
+        const std::string fallbackSumsUrl = "https://github.com/" + repo + "/releases/latest/download/SHA256SUMS.txt";
         warn("ClientMod: primary download failed (" + primaryUrl + "), retrying latest release...");
         zipBytes = HTTP::Get(fallbackUrl, 120);
         validZip = (zipBytes.size() > 100 && zipBytes[0] == 'P' && zipBytes[1] == 'K');
+        if (validZip) {
+            std::string sumsBody = HTTP::Get(fallbackSumsUrl, 30);
+            if (!VerifyOptionalSha256(zipBytes, "BeamMP.zip", sumsBody)) {
+                validZip = false;
+            }
+        }
     }
 
     if (!validZip) {
@@ -457,6 +541,7 @@ static std::mutex gUpdateMutex;
 static UpdateSnapshot gUpdateSnapshot { UpdateState::Idle, LAUNCHER_RELEASE_TAG, "", "" };
 static std::string gCachedZipUrl;
 static std::string gCachedExeUrl;
+static std::string gCachedSumsUrl;
 static std::string gCachedLatestTag;
 static bool gUpdateDownloadActive = false;
 
@@ -502,6 +587,7 @@ static void CheckPrivateUpdates() {
             std::lock_guard lock(gUpdateMutex);
             gCachedZipUrl.clear();
             gCachedExeUrl.clear();
+            gCachedSumsUrl.clear();
             gCachedLatestTag.clear();
         }
         SetUpdateSnapshot(UpdateState::UpToDate, LatestTag);
@@ -516,6 +602,7 @@ static void CheckPrivateUpdates() {
 
     std::string zipUrl;
     std::string exeUrl;
+    std::string sumsUrl;
     for (const auto& asset : Release["assets"]) {
         if (!asset.is_object() || !asset.contains("name") || !asset.contains("browser_download_url")
             || !asset["name"].is_string() || !asset["browser_download_url"].is_string()) {
@@ -529,6 +616,8 @@ static void CheckPrivateUpdates() {
         }
         if (name == "BeamMP.zip") {
             zipUrl = url;
+        } else if (name == "SHA256SUMS.txt") {
+            sumsUrl = url;
         }
 #if defined(_WIN32)
         else if (name == "BeamMP-Launcher.exe") {
@@ -546,6 +635,7 @@ static void CheckPrivateUpdates() {
         std::lock_guard lock(gUpdateMutex);
         gCachedZipUrl = std::move(zipUrl);
         gCachedExeUrl = std::move(exeUrl);
+        gCachedSumsUrl = std::move(sumsUrl);
         gCachedLatestTag = LatestTag;
         gUpdateSnapshot.state = UpdateState::Available;
         gUpdateSnapshot.currentTag = EmbeddedTag;
@@ -565,11 +655,13 @@ static void RunPrivateUpdateDownload() {
 
     std::string zipUrl;
     std::string exeUrl;
+    std::string sumsUrl;
     std::string LatestTag;
     {
         std::lock_guard lock(gUpdateMutex);
         zipUrl = gCachedZipUrl;
         exeUrl = gCachedExeUrl;
+        sumsUrl = gCachedSumsUrl;
         LatestTag = gCachedLatestTag;
     }
     if (LatestTag.empty() || (zipUrl.empty() && exeUrl.empty())) {
@@ -618,12 +710,25 @@ static void RunPrivateUpdateDownload() {
     bool allOk = true;
     std::string firstErr;
 
+    std::string sumsBody;
+    if (!sumsUrl.empty()) {
+        sumsBody = HTTP::Get(sumsUrl, 30);
+        if (sumsBody.empty()) {
+            warn("AutoUpdate: failed to download SHA256SUMS.txt, aborting update.");
+            failUpdate("Не удалось скачать контрольные суммы SHA256SUMS.txt.");
+            return;
+        }
+    }
+
     if (!zipUrl.empty()) {
         anyAssetMatched = true;
         zipBytes = HTTP::Get(zipUrl, 120);
         if (zipBytes.size() <= 100 || zipBytes[0] != 'P' || zipBytes[1] != 'K') {
             warn("AutoUpdate: downloaded BeamMP.zip is empty or invalid, skipping.");
             if (firstErr.empty()) firstErr = "Не удалось скачать BeamMP.zip (пустой или повреждённый файл).";
+            allOk = false;
+        } else if (!VerifyOptionalSha256(zipBytes, "BeamMP.zip", sumsBody)) {
+            if (firstErr.empty()) firstErr = "Ошибка проверки контрольной суммы SHA-256 для BeamMP.zip.";
             allOk = false;
         }
     }
@@ -634,6 +739,9 @@ static void RunPrivateUpdateDownload() {
         if (exeBytes.size() <= 100000 || exeBytes[0] != 'M' || exeBytes[1] != 'Z') {
             warn("AutoUpdate: downloaded BeamMP-Launcher.exe is empty or invalid PE, skipping.");
             if (firstErr.empty()) firstErr = "Не удалось скачать BeamMP-Launcher.exe (некорректный файл).";
+            allOk = false;
+        } else if (!VerifyOptionalSha256(exeBytes, "BeamMP-Launcher.exe", sumsBody)) {
+            if (firstErr.empty()) firstErr = "Ошибка проверки контрольной суммы SHA-256 для BeamMP-Launcher.exe.";
             allOk = false;
         }
     }
@@ -769,6 +877,9 @@ static void RunPrivateUpdateDownload() {
             } else {
                 info("AutoUpdate: restored BeamMP.zip from BeamMP.zip.bak after update failure.");
             }
+        } else if (!allOk && replacedZip && !backedUpZip) {
+            std::error_code rmEc;
+            fs::remove(DstZip, rmEc);
         } else if (backedUpZip) {
             std::error_code rmEc;
             fs::remove(BakZip, rmEc);
@@ -967,10 +1078,20 @@ void PreGame(const beammp_fs_string& GamePath) {
             std::string DstHash = fs::exists(ZipPath) ? Utils::GetSha256HashReallyFastFile(ZipPath.native()) : "";
             if (!SrcHash.empty() && SrcHash != DstHash) {
                 info("Installing local BeamMP.zip into mods/multiplayer/ (" + SrcHash.substr(0, 8) + ")");
+                fs::path tmpZip = ZipPath;
+                tmpZip += ".tmp";
                 std::error_code ec;
-                fs::copy_file(LocalZip, ZipPath, fs::copy_options::overwrite_existing, ec);
+                fs::copy_file(LocalZip, tmpZip, fs::copy_options::overwrite_existing, ec);
+                if (!ec) {
+                    fs::rename(tmpZip, ZipPath, ec);
+                }
                 if (ec) {
-                    error("Failed to copy local BeamMP.zip: " + ec.message());
+                    std::error_code rmEc;
+                    fs::remove(tmpZip, rmEc);
+                    error("Failed to install local BeamMP.zip: " + ec.message());
+                    if (!fs::exists(ZipPath)) {
+                        throw std::runtime_error("Не удалось установить BeamMP.zip в папку игры: " + ec.message());
+                    }
                 }
             }
         } else if (!fs::exists(ZipPath)) {

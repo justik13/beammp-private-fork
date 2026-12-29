@@ -48,5 +48,7 @@ private:
     bool IsDefault();
     bool mFailed { false };
     bool mDisableConfig { false };
+    bool mPasswordFromEnv { false };
+    std::string mFilePassword;
     std::string mConfigFileName;
 };

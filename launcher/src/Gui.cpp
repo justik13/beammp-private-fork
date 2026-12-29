@@ -38,12 +38,13 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #if __has_include("ReleaseTag.h")
 #include "ReleaseTag.h"
 #endif
 #ifndef LAUNCHER_RELEASE_TAG
-#define LAUNCHER_RELEASE_TAG "v1.1.5"
+#define LAUNCHER_RELEASE_TAG "v1.1.6"
 #endif
 
 namespace fs = std::filesystem;
@@ -376,6 +377,11 @@ int RunLauncherGui() {
         WS_OVERLAPPEDWINDOW,
         posX, posY, winW, winH,
         nullptr, nullptr, wc.hInstance, nullptr);
+    if (hwnd == nullptr) {
+        ::UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        MessageBoxW(nullptr, L"Не удалось создать окно лаунчера.", L"BeamMP Launcher", MB_OK | MB_ICONERROR);
+        return 1;
+    }
 
     BOOL darkMode = TRUE;
     DwmSetWindowAttribute(hwnd, 20, &darkMode, sizeof(darkMode));
@@ -398,10 +404,17 @@ int RunLauncherGui() {
 
     ApplyTheme(dpiScale);
 
-    const char* fontCandidates[] = {
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf"
-    };
+    std::vector<fs::path> fontCandidates;
+    wchar_t winDirBuf[MAX_PATH] {};
+    UINT winDirLen = GetWindowsDirectoryW(winDirBuf, MAX_PATH);
+    if (winDirLen > 0 && winDirLen < MAX_PATH) {
+        fs::path fontsDir = fs::path(winDirBuf) / L"Fonts";
+        fontCandidates.push_back(fontsDir / L"segoeui.ttf");
+        fontCandidates.push_back(fontsDir / L"arial.ttf");
+    } else {
+        fontCandidates.push_back(L"C:\\Windows\\Fonts\\segoeui.ttf");
+        fontCandidates.push_back(L"C:\\Windows\\Fonts\\arial.ttf");
+    }
     static const ImWchar kGlyphRanges[] = {
         0x0020, 0x00FF, // Basic Latin + Latin Supplement (incl. « »)
         0x0400, 0x052F, // Cyrillic + Cyrillic Supplement
@@ -409,9 +422,11 @@ int RunLauncherGui() {
         0,
     };
     bool fontLoaded = false;
-    for (const char* path : fontCandidates) {
-        if (fs::exists(path)) {
-            if (io.Fonts->AddFontFromFileTTF(path, 17.0f * dpiScale, nullptr, kGlyphRanges)) {
+    for (const auto& path : fontCandidates) {
+        std::error_code fEc;
+        if (fs::exists(path, fEc) && !fEc) {
+            std::string pathUtf8 = PathToUtf8(path);
+            if (io.Fonts->AddFontFromFileTTF(pathUtf8.c_str(), 17.0f * dpiScale, nullptr, kGlyphRanges)) {
                 fontLoaded = true;
                 break;
             }
@@ -534,9 +549,13 @@ int RunLauncherGui() {
 
                 ImGui::Spacing();
 
+                const bool isUpdating = (updateSnap.state == UpdateState::Downloading);
                 const bool isBusy = IsAutoJoinPending() || (CoreGameConnected.load() && !Terminate.load());
                 const std::string curNick = GetConfiguredNickname();
                 if (!isBusy) {
+                    if (isUpdating) {
+                        ImGui::BeginDisabled(true);
+                    }
                     if (AccentButton("Подключиться", ImVec2(145.0f * dpiScale, 0))) {
                         std::string nickErr;
                         std::string ipStr;
@@ -553,6 +572,9 @@ int RunLauncherGui() {
                             ConfigSave();
                             RequestAutoJoin(ipStr, portVal, passBuf);
                         }
+                    }
+                    if (isUpdating) {
+                        ImGui::EndDisabled();
                     }
                 } else {
                     if (DangerButton("Отключиться", ImVec2(145.0f * dpiScale, 0))) {
@@ -657,6 +679,9 @@ int RunLauncherGui() {
                             SetUiStatus("Подставлен " + bm.ip + ":" + std::to_string(bm.port));
                         }
                         ImGui::SameLine();
+                        if (isUpdating || isBusy) {
+                            ImGui::BeginDisabled(true);
+                        }
                         if (ImGui::Button("Подключить", ImVec2(goW, 0))) {
                             std::string nickErr;
                             if (!ValidateNickname(curNick, nickErr)) {
@@ -672,6 +697,9 @@ int RunLauncherGui() {
                                 ConfigSave();
                                 RequestAutoJoin(bm.ip, bm.port, bm.password);
                             }
+                        }
+                        if (isUpdating || isBusy) {
+                            ImGui::EndDisabled();
                         }
                         ImGui::SameLine();
                         if (ImGui::Button("X", ImVec2(delW, 0))) {

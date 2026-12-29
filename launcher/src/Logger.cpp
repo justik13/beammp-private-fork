@@ -57,7 +57,7 @@ std::string getDate() {
 void InitLog() {
     std::lock_guard lock(gLogMutex);
     std::ofstream LFS;
-    LFS.open(GetEP() + beammp_wide("Launcher.log"));
+    LFS.open(GetBP() / beammp_wide("Launcher.log"));
     if (!LFS.is_open()) {
         if (HasConsole()) {
             beammp_stdout << L"logger file init failed!\n";
@@ -67,7 +67,7 @@ void InitLog() {
 }
 void addToLog(const std::string& Line) {
     std::lock_guard lock(gLogMutex);
-    std::ofstream LFS(GetEP() + beammp_wide("Launcher.log"), std::ios_base::app | std::ios_base::binary);
+    std::ofstream LFS(GetBP() / beammp_wide("Launcher.log"), std::ios_base::app | std::ios_base::binary);
     if (LFS.is_open()) {
         LFS.write(Line.data(), static_cast<std::streamsize>(Line.size()));
     }

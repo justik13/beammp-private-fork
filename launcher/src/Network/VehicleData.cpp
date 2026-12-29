@@ -18,6 +18,9 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #elif defined(__linux__)
 #include "linuxfixes.h"
 #include <arpa/inet.h>
@@ -106,17 +109,33 @@ void SendLarge(std::string Data) {
     TCPSend(Data, TCPSock.load());
 }
 
+static bool IsAllowedUdpPacketCode(std::string_view Packet) {
+    if (Packet.empty()) {
+        return false;
+    }
+    const char c = Packet[0];
+    return c == 'p' || c == 'Z' || (c >= 'V' && c <= 'Y') || c == 'u' || c == 'N';
+}
+
 void UDPParser(std::string_view Packet) {
     if (Packet.substr(0, 4) == "ABG:") {
         auto substr = Packet.substr(4);
         try {
             auto res = DeComp(std::span<const char>(substr.data(), substr.size()));
             std::string DeCompPacket = std::string(res.data(), res.size());
+            if (!IsAllowedUdpPacketCode(DeCompPacket)) {
+                debug("Ignored unexpected UDP packet code after decompression");
+                return;
+            }
             ServerParser(DeCompPacket);
         } catch (const std::runtime_error&) {
             error("Error in decompression of UDP, ignoring");
         }
     } else {
+        if (!IsAllowedUdpPacketCode(Packet)) {
+            debug("Ignored unexpected UDP packet code");
+            return;
+        }
         ServerParser(Packet);
     }
 }
@@ -138,6 +157,15 @@ void UDPRcv() {
     int32_t Rcv = recvfrom(sock, Ret.data(), int(Ret.size()) - 1, 0, (sockaddr*)&FromServer, &clientLength);
     if (Rcv <= 0)
         return;
+    {
+        std::scoped_lock lock(UDPSendMutex);
+        if (ToServer == nullptr
+            || FromServer.sin_family != AF_INET
+            || FromServer.sin_addr.s_addr != ToServer->sin_addr.s_addr
+            || FromServer.sin_port != ToServer->sin_port) {
+            return;
+        }
+    }
     Ret[Rcv] = 0;
     UDPParser(std::string_view(Ret.data(), Rcv));
 }
@@ -183,6 +211,11 @@ void UDPClientMain(const std::string& IP, int Port) {
             WSACleanup();
             return;
         }
+#if defined(_WIN32)
+        DWORD bytesReturned = 0;
+        BOOL newBehavior = FALSE;
+        WSAIoctl(newSock, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior), nullptr, 0, &bytesReturned, nullptr, nullptr);
+#endif
         UDPSock.store(static_cast<uint64_t>(newSock));
     }
 

@@ -38,12 +38,25 @@ void lowExit(int code) {
 }
 
 beammp_fs_string GetGameDir() {
+    beammp_fs_string dir = GameDir;
 #if defined(_WIN32)
-    auto pos = GameDir.find_last_of(L'\\');
-    return pos == beammp_fs_string::npos ? GameDir : GameDir.substr(0, pos);
+    while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) {
+        dir.pop_back();
+    }
+    std::error_code ec;
+    if (!dir.empty() && std::filesystem::is_regular_file(dir, ec) && !ec) {
+        dir = std::filesystem::path(dir).parent_path().wstring();
+    }
+    return dir;
 #elif defined(__linux__)
-    auto pos = GameDir.find_last_of('/');
-    return pos == beammp_fs_string::npos ? GameDir : GameDir.substr(0, pos);
+    while (dir.size() > 1 && dir.back() == '/') {
+        dir.pop_back();
+    }
+    std::error_code ec;
+    if (!dir.empty() && std::filesystem::is_regular_file(dir, ec) && !ec) {
+        dir = std::filesystem::path(dir).parent_path().string();
+    }
+    return dir;
 #endif
 }
 #ifdef _WIN32

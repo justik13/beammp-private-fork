@@ -292,7 +292,7 @@ namespace Utils {
             size_t Read = 0;
             std::vector<char> Data;
             while (Read < FileSize) {
-                Data.resize(std::min<size_t>(FileSize - Read, 4096));
+                Data.resize(std::min<size_t>(FileSize - Read, 1024 * 1024));
                 stream.read(Data.data(), static_cast<std::streamsize>(Data.size()));
                 const size_t RealDataSize = static_cast<size_t>(stream.gcount());
                 if (RealDataSize == 0) {

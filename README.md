@@ -45,17 +45,21 @@
   - `VehicleEvent.cpp`: `UUl()` теперь дублирует непустые ошибки отключения (например, отсутствующий мод) в красный блок ошибок самого лаунчера (`SetUiStatus`).
 - **`v1.1.5` — полный отказ от FFI pointer arithmetic в `positionGE.lua`:**
   - Заменены буферы с `+ 1`/`+ 9` на упакованную структуру `TimeSyncReqPacket` (`11` B) и `ffi.copy(recvPkt, "Z" .. rawData, PKT_SIZE)`, так как LuaJIT в BeamNG `0.41` отклоняет `+` на `uint8_t*` cdata; подтверждено `0` исключений Lua и `0` ошибок MP в живой игре.
+- **`v1.1.6` — комплексные исправления по итогам контраудита:**
+  - **Лаунчер (`launcher/`):** исправлена регрессия `'E'` → `UUl()` (события плагинов больше не ломают статус GUI); добавлена проверка `FromServer == ToServer` и опкодов в `UDPRcv` + `SIO_UDP_CONNRESET`; исправлены `GetGamePath()` (ошибочная вложенность `startup.ini` + UTF-8 `--user-path` + BOM + мьютекс) и `GetGameDir()` (путь без `\`); ускорено SHA-256 хеширование (`1 MiB` буфер), добавлен пропуск уже совпадающих модов в `mods/multiplayer/`, запрет перезаписи `BeamMP.zip` сервером и снятие лимита `2 GiB` для внешних 0-MB карт; в апдейтере добавлены проверка `CURLINFO_EFFECTIVE_URL`, верификация `SHA256SUMS.txt`, безопасный `ExitProcess(0)` в `URelaunch()`, блокировка кнопок подключения при скачивании, динамический путь к шрифтам Windows, `GetBP()` в `Logger.cpp` и `port <= 65534`.
+  - **Сервер (`server/`):** исправлен порядок разрушения `~StateThreadData()` / `~TLuaEngine()` (плюс `lua_close` и снятие отравления `Application::mShutdown` в doctest), порядок разрушения `TConsole` (`mLogFileStream` до `mCommandline`), `is_interactive()` (`&&` в `windows_impl.cpp`), dual-completion `ReadSocketWithTimeout` без UAF, отмена pre-auth сокетов и POSIX join-before-close на shutdown, проверка shutdown/disconnect в Linux `sendfile`, атомарный `TPPSMonitor` без деления на ноль, лимит `64 KiB` на UDP `"ABG:"` и `'N'`, `BEAMMP_PASSWORD` из env не записывается в `ServerConfig.toml`, `MP.SetVehicleMeta` принимает строки и `0/1/2`, а юнит-тест `TClient::AcceptPositionSeq` проверяет реальный класс.
+  - **Клиент (`client/`) и инструменты (`tools/`, CI):** `positionGE.lua` переведён на 8-слотовый буфер с передачей `playoutServerMs = getServerTimeMs() - targetBufMs` (убран конфликт буфера с `directPredict`), выдачей одного свежего снимка в mailbox, нормализацией кватернионов, `pcall`-защитой `ffi.cdef`, чисткой `clearVehicle`/`markTeleport` из `MPVehicleGE.lua` и защитой `setPing`; в `positionVE.lua` исправлен расчёт `remoteData.acc` при slow-mo и на первом пакете; в `MPCoreNetwork.lua` / `MPGameNetwork.lua` добавлен таймаут `isConnecting` и nil-защиты; в CI добавлены `permissions: contents: read`, post-strip `--version` и публикация `SHA256SUMS.txt`.
 
 ## Структура репозитория
 
-- `server/` — форк `BeamMP-Server` (C++20 + Lua 5.3.5) с подмодулями `deps/commandline`, `deps/toml11`
+- `server/` — форк `BeamMP-Server` (C++20 + Lua 5.3) с завендоренными `deps/commandline`, `deps/toml11`
 - `launcher/` — форк `BeamMP-Launcher` (C++20, Windows)
 - `client/` — форк клиентского Lua-мода `BeamMP`
 - `docs/` — [PROTOCOL.md](docs/PROTOCOL.md) (спецификация протокола `fork-1`)
 - `templates/` — готовые шаблоны `ServerConfig.example.toml`, `Launcher.example.cfg`, `beammp.service` (systemd) и `README-FRIENDS.txt` (памятка для друзей)
 - `tools/gen_manifest.py` — генератор `mods.json` с SHA-256 для VPS
 - `tools/pack_client.py` — сборщик `dist/BeamMP.zip`
-- `.github/workflows/build.yml` — сборка Linux-сервера, Windows-лаунчера и `BeamMP.zip` в GitHub Actions
+- `.github/workflows/build.yml` — сборка Linux/Windows-сервера, Windows-лаунчера, `BeamMP.zip` и `SHA256SUMS.txt` в GitHub Actions
 
 ## Готовые сборки (GitHub Releases)
 

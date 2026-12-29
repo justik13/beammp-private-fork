@@ -191,14 +191,25 @@ std::pair<bool, std::string> LuaAPI::MP::TriggerClientEventUnreliable(int Player
     return { false, "Invalid Player ID" };
 }
 
-std::pair<bool, std::string> LuaAPI::MP::SetVehicleMeta(int PID, int VID, const std::string& KindStr, int OwnerId, int Generation) {
+std::pair<bool, std::string> LuaAPI::MP::SetVehicleMeta(int PID, int VID, const sol::object& KindObj, int OwnerId, int Generation) {
     uint8_t kind = 0;
-    if (KindStr == "traffic") {
-        kind = 1;
-    } else if (KindStr == "prop") {
-        kind = 2;
-    } else if (KindStr != "player") {
-        return { false, "Invalid kind (expected player/traffic/prop)" };
+    if (KindObj.is<int>()) {
+        const int kindInt = KindObj.as<int>();
+        if (kindInt < 0 || kindInt > 2) {
+            return { false, "Invalid kind (expected player/traffic/prop or 0/1/2)" };
+        }
+        kind = static_cast<uint8_t>(kindInt);
+    } else if (KindObj.is<std::string>()) {
+        const std::string KindStr = KindObj.as<std::string>();
+        if (KindStr == "traffic") {
+            kind = 1;
+        } else if (KindStr == "prop") {
+            kind = 2;
+        } else if (KindStr != "player") {
+            return { false, "Invalid kind (expected player/traffic/prop or 0/1/2)" };
+        }
+    } else {
+        return { false, "Invalid kind (expected player/traffic/prop or 0/1/2)" };
     }
     if (Generation < 0 || Generation > 255) {
         return { false, "Generation must be 0..255" };
@@ -427,7 +438,12 @@ void LuaAPI::MP::Set(int ConfigID, sol::object NewValue) {
         break;
     case 2: // max cars
         if (NewValue.is<int>()) {
-            Application::Settings.set(Settings::Key::General_MaxCars, NewValue.as<int>());
+            const int val = NewValue.as<int>();
+            if (val < 0) {
+                beammp_lua_error("set invalid argument [2]: MaxCars must be >= 0");
+                break;
+            }
+            Application::Settings.set(Settings::Key::General_MaxCars, val);
             beammp_info(std::string("Set `MaxCars` to ") + std::to_string(Application::Settings.getAsInt(Settings::Key::General_MaxCars)));
         } else {
             beammp_lua_error("set invalid argument [2] expected integer");
@@ -435,7 +451,12 @@ void LuaAPI::MP::Set(int ConfigID, sol::object NewValue) {
         break;
     case 3: // max players
         if (NewValue.is<int>()) {
-            Application::Settings.set(Settings::Key::General_MaxPlayers, NewValue.as<int>());
+            const int val = NewValue.as<int>();
+            if (val < 1) {
+                beammp_lua_error("set invalid argument [2]: MaxPlayers must be >= 1");
+                break;
+            }
+            Application::Settings.set(Settings::Key::General_MaxPlayers, val);
             beammp_info(std::string("Set `MaxPlayers` to ") + std::to_string(Application::Settings.getAsInt(Settings::Key::General_MaxPlayers)));
         } else {
             beammp_lua_error("set invalid argument [2] expected integer");

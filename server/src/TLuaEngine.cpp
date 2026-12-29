@@ -56,12 +56,60 @@ TLuaEngine::TLuaEngine()
     }
     Application::RegisterShutdownHandler([&] {
         Application::SetSubsystemStatus("LuaEngine", Application::Status::ShuttingDown);
+        mStopping.store(true, std::memory_order_release);
+        mResultsToCheckCond.notify_all();
         if (mThread.joinable()) {
             mThread.join();
+        }
+        {
+            std::unique_lock Lock(mLuaStatesMutex);
+            for (auto& [id, st] : mLuaStates) {
+                if (st) {
+                    st->Stop();
+                }
+            }
         }
         Application::SetSubsystemStatus("LuaEngine", Application::Status::Shutdown);
     });
     IThreaded::Start();
+}
+
+TLuaEngine::~TLuaEngine() noexcept {
+    mStopping.store(true, std::memory_order_release);
+    mResultsToCheckCond.notify_all();
+    if (mThread.joinable()) {
+        mThread.join();
+    }
+    {
+        std::unique_lock Lock(mLuaStatesMutex);
+        for (auto& [id, st] : mLuaStates) {
+            if (st) {
+                st->Stop();
+            }
+        }
+        mLuaStates.clear();
+    }
+    if (LuaAPI::MP::Engine == this) {
+        LuaAPI::MP::Engine = nullptr;
+    }
+    beammp_debug("Lua Engine terminated");
+}
+
+void TLuaEngine::StateThreadData::Stop() noexcept {
+    mStopping.store(true, std::memory_order_release);
+    mStateFunctionQueueCond.notify_all();
+    if (mThread.joinable() && mThread.get_id() != std::this_thread::get_id()) {
+        mThread.join();
+    }
+}
+
+TLuaEngine::StateThreadData::~StateThreadData() noexcept {
+    Stop();
+    if (mState != nullptr) {
+        lua_close(mState);
+        mState = nullptr;
+    }
+    beammp_debug("\"" + mStateId + "\" destroyed");
 }
 
 void TLuaEngine::operator()() {
@@ -83,7 +131,7 @@ void TLuaEngine::operator()() {
 
     auto ResultCheckThread = std::thread([&] {
         RegisterThread("ResultCheckThread");
-        while (!Application::IsShuttingDown()) {
+        while (!mStopping.load(std::memory_order_acquire) && !Application::IsShuttingDown()) {
             std::unique_lock Lock(mResultsToCheckMutex);
             if (!mResultsToCheck.empty()) {
                 mResultsToCheck.remove_if([](const std::shared_ptr<TLuaResult>& Ptr) -> bool {
@@ -105,7 +153,7 @@ void TLuaEngine::operator()() {
     });
     // event loop
     auto Before = std::chrono::high_resolution_clock::now();
-    while (!Application::IsShuttingDown()) {
+    while (!mStopping.load(std::memory_order_acquire) && !Application::IsShuttingDown()) {
         { // Timed Events Scope
             std::unique_lock Lock(mTimedEventsMutex);
             for (auto& Timer : mTimedEvents) {
@@ -1203,7 +1251,7 @@ void TLuaEngine::StateThreadData::RegisterEvent(const std::string& EventName, co
 
 void TLuaEngine::StateThreadData::operator()() {
     RegisterThread("Lua:" + mStateId);
-    while (!Application::IsShuttingDown()) {
+    while (!mStopping.load(std::memory_order_acquire) && !Application::IsShuttingDown()) {
         { // StateExecuteQueue Scope
             std::unique_lock Lock(mStateExecuteQueueMutex);
             if (!mStateExecuteQueue.empty()) {
@@ -1254,12 +1302,18 @@ void TLuaEngine::StateThreadData::operator()() {
             auto NotExpired = mStateFunctionQueueCond.wait_for(Lock,
                 std::chrono::milliseconds(500),
                 [&]() -> bool {
+                    if (mStopping.load(std::memory_order_acquire) || Application::IsShuttingDown()) {
+                        return true;
+                    }
                     if (!mStateFunctionQueue.empty()) {
                         return true;
                     }
                     std::unique_lock ExecLock(mStateExecuteQueueMutex);
                     return !mStateExecuteQueue.empty();
                 });
+            if (mStopping.load(std::memory_order_acquire) || Application::IsShuttingDown()) {
+                break;
+            }
             if (NotExpired && !mStateFunctionQueue.empty()) {
                 auto ProfStart = prof::now();
                 auto TheQueuedFunction = std::move(mStateFunctionQueue.front());
@@ -1487,6 +1541,4 @@ MP.RegisterEvent("arrayBoundaryEvent", "arrayBoundaryHandler")
     const auto* ArrayRoundtripValue = std::get_if<std::string>(&ArrayRoundtripSnapshot.Result.V);
     REQUIRE(ArrayRoundtripValue != nullptr);
     CHECK(*ArrayRoundtripValue == "first|second|true|true");
-
-    Application::GracefullyShutdown();
 }

@@ -259,7 +259,7 @@ void RegisterThread(const std::string& str);
 void LogChatMessage(const std::string& name, int id, const std::string& msg);
 
 std::vector<uint8_t> Comp(std::span<const uint8_t> input);
-std::vector<uint8_t> DeComp(std::span<const uint8_t> input);
+std::vector<uint8_t> DeComp(std::span<const uint8_t> input, size_t maxDecompressedSize = 30ULL * 1024ULL * 1024ULL);
 
 std::string GetPlatformAgnosticErrorString();
 #define S_DSN SU_RAW

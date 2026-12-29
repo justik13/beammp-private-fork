@@ -30,6 +30,8 @@
 #include <mutex>
 #include <span>
 #include <string_view>
+#include <unordered_set>
+#include <vector>
 
 struct TConnection;
 
@@ -119,6 +121,9 @@ private:
     std::atomic<int> mActiveIdentifyThreads { 0 };
     std::mutex mIdentifyDoneMutex;
     std::condition_variable mIdentifyDoneCv;
+    std::mutex mPreAuthMutex;
+    std::unordered_set<boost::asio::ip::tcp::socket*> mPreAuthSockets;
+    std::vector<std::weak_ptr<TClient>> mPreAuthClients;
     std::atomic<int64_t> mLastUdpWarnMs { 0 };
     std::atomic<uint64_t> mSuppressedUdpWarns { 0 };
     std::atomic<int64_t> mLastUdpRcvWarnMs { 0 };

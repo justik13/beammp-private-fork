@@ -10,7 +10,8 @@ local M = {}
 local ffi = require("ffi")
 local bit = require("bit")
 
-ffi.cdef[[
+if not pcall(ffi.typeof, "BinaryPosPacket") then
+	ffi.cdef[[
 #pragma pack(push, 1)
 typedef struct {
     char code[2];
@@ -41,6 +42,7 @@ typedef struct {
 } TimeSyncReqPacket;
 #pragma pack(pop)
 ]]
+end
 
 assert(ffi.sizeof("BinaryPosPacket") == 84, "BinaryPosPacket size mismatch")
 assert(ffi.sizeof("TimeSyncReqPacket") == 11, "TimeSyncReqPacket size mismatch")
@@ -233,7 +235,8 @@ local function sendVehiclePosRot(data, gameVehicleID)
 	log('W', 'sendVehiclePosRot', 'Ignored malformed position payload for ' .. tostring(serverVehicleID))
 end
 
-local function deliverBinaryToVE(serverVehicleID, item, tpFlag)
+local RING_SIZE = 8
+local function deliverBinaryToVE(serverVehicleID, item, tpFlag, playoutDelayMs)
 	local vehicle = MPVehicleGE.getVehicleByServerID(serverVehicleID)
 	if not vehicle then return end
 
@@ -247,6 +250,7 @@ local function deliverBinaryToVE(serverVehicleID, item, tpFlag)
 		if not clockSynced then
 			effFlags = bit.band(effFlags, bit.bnot(0x02))
 		end
+		local playoutServerMs = getServerTimeMs() - (playoutDelayMs or 0)
 		local flat = string.format(
 			"B|%.3f|%d|%.2f|%.4f,%.4f,%.4f|%.4f,%.4f,%.4f|%.5f,%.5f,%.5f,%.5f|%.4f,%.4f,%.4f|%.4f,%.3f,%.3f,%.3f|%d|%d|%d|%.3f",
 			item.sendMs, effFlags, item.simSpeed,
@@ -255,7 +259,7 @@ local function deliverBinaryToVE(serverVehicleID, item, tpFlag)
 			item.qx, item.qy, item.qz, item.qw,
 			item.rvx, item.rvy, item.rvz,
 			item.steer, item.throttle, item.brake, item.clutch,
-			item.senderRttMs, item.gen, tpFlag, getServerTimeMs()
+			item.senderRttMs, item.gen, tpFlag, playoutServerMs
 		)
 		be:sendToMailbox("vehPosPckt" .. serverVehicleID, flat)
 	end
@@ -350,6 +354,16 @@ local function handleBinaryPos(rawData)
 		return
 	end
 
+	local qLenSq = qx * qx + qy * qy + qz * qz + qw * qw
+	if qLenSq < 1e-6 then
+		return
+	end
+	local qInvLen = 1.0 / math.sqrt(qLenSq)
+	qx = qx * qInvLen
+	qy = qy * qInvLen
+	qz = qz * qInvLen
+	qw = qw * qInvLen
+
 	local st = getOrCreateBuf(serverVehicleID)
 	local genChanged = (st.lastGen ~= nil and st.lastGen ~= gen)
 	local streamReset = (st.lastArrMs ~= nil and (arrMs - st.lastArrMs) > 2000)
@@ -416,7 +430,7 @@ local function handleBinaryPos(rawData)
 		st.tail = 1
 		st.count = 0
 		st.lastBufMs = 0
-		deliverBinaryToVE(serverVehicleID, item, 1)
+		deliverBinaryToVE(serverVehicleID, item, 1, 0)
 		return
 	end
 
@@ -429,22 +443,22 @@ local function handleBinaryPos(rawData)
 			st.tail = 1
 			st.count = 0
 		end
-		deliverBinaryToVE(serverVehicleID, item, 0)
+		deliverBinaryToVE(serverVehicleID, item, 0, 0)
 		return
 	end
 
-	-- 4-slot adaptive jitter ring buffer (zero JSON, no packet drop on <15 ms spacing)
-	if st.count >= 4 then
+	-- 8-slot adaptive jitter ring buffer (accommodates up to 100 Hz @ 45 ms without premature flush)
+	if st.count >= RING_SIZE then
 		local oldest = st.ring[st.head]
 		st.ring[st.head] = nil
-		st.head = (st.head % 4) + 1
+		st.head = (st.head % RING_SIZE) + 1
 		st.count = st.count - 1
 		if oldest then
-			deliverBinaryToVE(serverVehicleID, oldest, 0)
+			deliverBinaryToVE(serverVehicleID, oldest, 0, targetBufMs)
 		end
 	end
 	st.ring[st.tail] = item
-	st.tail = (st.tail % 4) + 1
+	st.tail = (st.tail % RING_SIZE) + 1
 	st.count = st.count + 1
 end
 
@@ -457,12 +471,15 @@ local function handle(rawData)
 end
 
 local function setPing(ping)
-	local p = ping / 1000
+	local pingNum = tonumber(ping)
+	if not pingNum or pingNum < 0 then return end
+	local p = pingNum / 1000
 	be:queueAllObjectLua("if positionVE then positionVE.setPing("..p..") end")
 end
 
 local function setPosition(gameVehicleID, x, y, z)
 	local veh = getObjectByID(gameVehicleID)
+	if not veh then return end
 	veh:setPositionNoPhysicsReset(Point3F(x, y, z))
 end
 
@@ -483,7 +500,9 @@ local function setPositionRotationVelocity(gameVehicleID, positionData)
 	-- Reject non-finite values and degenerate zero quaternions before teleporting physics.
 	if not (isFiniteNum(pos.x) and isFiniteNum(pos.y) and isFiniteNum(pos.z)) then return end
 	if not (isFiniteNum(newRot.x) and isFiniteNum(newRot.y) and isFiniteNum(newRot.z) and isFiniteNum(newRot.w)) then return end
-	if (newRot.x*newRot.x + newRot.y*newRot.y + newRot.z*newRot.z + newRot.w*newRot.w) < 1e-6 then return end
+	local qLenSq = newRot.x*newRot.x + newRot.y*newRot.y + newRot.z*newRot.z + newRot.w*newRot.w
+	if qLenSq < 1e-6 then return end
+	newRot = newRot:normalized()
 	if not (isFiniteNum(vel.x) and isFiniteNum(vel.y) and isFiniteNum(vel.z)) then return end
 	if not (isFiniteNum(rvel.x) and isFiniteNum(rvel.y) and isFiniteNum(rvel.z)) then return end
 	if not (isFiniteNum(vehVel.x) and isFiniteNum(vehVel.y) and isFiniteNum(vehVel.z)) then return end
@@ -523,16 +542,20 @@ local function onPreRender(dt)
 	local tNow = nowMs()
 	for serverVehicleID, st in pairs(jbuf) do
 		local targetBufMs = st.lastBufMs
+		local lastDue = nil
 		while st.count > 0 do
 			local item = st.ring[st.head]
 			if item and (tNow - item.arrMs) >= targetBufMs then
 				st.ring[st.head] = nil
-				st.head = (st.head % 4) + 1
+				st.head = (st.head % RING_SIZE) + 1
 				st.count = st.count - 1
-				deliverBinaryToVE(serverVehicleID, item, 0)
+				lastDue = item
 			else
 				break
 			end
+		end
+		if lastDue then
+			deliverBinaryToVE(serverVehicleID, lastDue, 0, targetBufMs)
 		end
 		if st.lastArrMs ~= nil and (tNow - st.lastArrMs) > 60000 then
 			jbuf[serverVehicleID] = nil
@@ -560,14 +583,26 @@ local function resetSessionState()
 	clockSyncTimer = 0
 end
 
+local function clearVehicle(svid)
+	if not svid then return end
+	jbuf[svid] = nil
+	sendSeq[svid] = nil
+	tpBurstLeft[svid] = nil
+	localMeta[svid] = nil
+end
+
+local function markTeleport(svid)
+	if not svid then return end
+	tpBurstLeft[svid] = 2
+end
+
 local function onVehicleDestroyed(gameVehicleID)
-	if MPVehicleGE and MPVehicleGE.getServerVehicleID then
-		local svid = MPVehicleGE.getServerVehicleID(gameVehicleID)
-		if svid then
-			jbuf[svid] = nil
-			sendSeq[svid] = nil
-			tpBurstLeft[svid] = nil
-			localMeta[svid] = nil
+	-- MPVehicleGE.onVehicleDestroyed runs first and calls positionGE.clearVehicle(svid)
+	-- before removing the vehicle entry; avoid calling getServerVehicleID() here to prevent traceback spam.
+	if MPVehicleGE and MPVehicleGE.getVehicleByGameID then
+		local veh = MPVehicleGE.getVehicleByGameID(gameVehicleID)
+		if veh and veh.serverVehicleString then
+			clearVehicle(veh.serverVehicleString)
 		end
 	end
 end
@@ -608,7 +643,7 @@ local function onUpdate(dtReal, dtSim, dtRaw)
 		pingTimer = pingTimer + dtReal
 		if pingTimer >= PING_UPDATE_INTERVAL then
 			pingTimer = 0
-			local players = getPlayers()
+			local players = MPVehicleGE and MPVehicleGE.getPlayers and MPVehicleGE.getPlayers() or {}
 			for _, player in pairs(players) do
 				player.hasUpdatedPing = false
 			end
@@ -658,6 +693,8 @@ M.setPing                     = setPing
 M.setActualSimSpeed           = setActualSimSpeed
 M.getActualSimSpeed           = getActualSimSpeed
 M.setVehicleMeta              = setVehicleMeta
+M.clearVehicle                = clearVehicle
+M.markTeleport                = markTeleport
 M.getServerTimeMs             = getServerTimeMs
 M.getRTTMs                    = getRTTMs
 M.isClockSynced               = isClockSynced

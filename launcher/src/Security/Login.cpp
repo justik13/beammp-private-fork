@@ -29,7 +29,11 @@ std::string Login(const std::string& fields) {
         UserRole = "";
         UserID = -1;
         LoginAuth = false;
-        return "";
+        nlohmann::json resp = {
+            { "success", false },
+            { "message", "Logged out" }
+        };
+        return resp.dump();
     }
     std::string nick = GetConfiguredNickname();
     if (nick.empty()) {

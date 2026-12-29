@@ -16,10 +16,10 @@ file(GLOB source_files "src/*.cpp" "src/*/*.cpp" "src/*/*.hpp" "include/*.h"  "i
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(CURL REQUIRED)
 
-set(LAUNCHER_RELEASE_TAG "v1.1.5" CACHE STRING "Embedded launcher release tag")
+set(LAUNCHER_RELEASE_TAG "v1.1.6" CACHE STRING "Embedded launcher release tag")
 string(REGEX REPLACE "^\"|\"$" "" LAUNCHER_RELEASE_TAG "${LAUNCHER_RELEASE_TAG}")
 if (LAUNCHER_RELEASE_TAG STREQUAL "")
-    set(LAUNCHER_RELEASE_TAG "v1.1.5")
+    set(LAUNCHER_RELEASE_TAG "v1.1.6")
 endif()
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseTag.h.in"

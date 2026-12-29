@@ -55,18 +55,39 @@ def main() -> int:
     external_bytes = 0
     skipped = 0
 
+    seen_lower = {}
     for entry in sorted(os.listdir(args.mods_dir)):
         full = os.path.join(args.mods_dir, entry)
+        if os.path.islink(full):
+            print(f"SKIP symlink: {entry}")
+            skipped += 1
+            continue
         if not os.path.isfile(full):
             continue
-        if not entry.lower().endswith(".zip"):
+        low = entry.lower()
+        if not low.endswith(".zip"):
             continue
+        if len(entry) <= 4 or low == "beammp.zip" or any(ord(c) < 0x20 or ord(c) == 0x7F or c in ":/\\" for c in entry):
+            print(f"SKIP invalid mod filename: {entry}")
+            skipped += 1
+            continue
+        if low in seen_lower:
+            print(f"WARN case-collision with '{seen_lower[low]}': skipping '{entry}'", file=sys.stderr)
+            skipped += 1
+            continue
+        seen_lower[low] = entry
         size = os.path.getsize(full)
         if size <= 0:
             print(f"SKIP empty zip: {entry}")
             skipped += 1
             continue
-        if entry.lower() in auto_set:
+        with open(full, "rb") as zf:
+            magic = zf.read(2)
+        if magic != b"PK":
+            print(f"SKIP non-ZIP file (bad magic): {entry}")
+            skipped += 1
+            continue
+        if low in auto_set:
             print(f"SKIP auto-download (keep on VPS): {entry} ({size / (1024**2):.2f} MiB)")
             total_bytes += size
             continue
@@ -84,7 +105,7 @@ def main() -> int:
 
     out_dir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(out_dir, exist_ok=True)
-    tmp_out = args.out + ".tmp"
+    tmp_out = f"{args.out}.{os.getpid()}.tmp"
     try:
         with open(tmp_out, "w", encoding="utf-8", newline="\n") as f:
             json.dump(manifest, f, indent=4, ensure_ascii=False)

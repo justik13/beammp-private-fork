@@ -80,5 +80,18 @@ std::string HTTP::Get(const std::string& IP, long timeoutSec) {
         error("GET to " + IP + " returned HTTP " + std::to_string(httpCode));
         return "";
     }
+    char* effUrl = nullptr;
+    if (curl_easy_getinfo(handle, CURLINFO_EFFECTIVE_URL, &effUrl) == CURLE_OK && effUrl != nullptr) {
+        std::string finalUrl(effUrl);
+        const bool trusted = finalUrl.rfind("https://api.github.com/", 0) == 0
+            || finalUrl.rfind("https://github.com/", 0) == 0
+            || finalUrl.rfind("https://objects.githubusercontent.com/", 0) == 0
+            || finalUrl.rfind("https://release-assets.githubusercontent.com/", 0) == 0
+            || finalUrl.rfind("https://raw.githubusercontent.com/", 0) == 0;
+        if (!trusted) {
+            error("HTTP::Get rejected untrusted redirect target: " + finalUrl);
+            return "";
+        }
+    }
     return Ret;
 }

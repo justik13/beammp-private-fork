@@ -1,5 +1,8 @@
 name: Build Private BeamMP Fork
 
+permissions:
+  contents: read
+
 on:
   push:
     branches:
@@ -52,7 +55,7 @@ jobs:
       - name: Configure BeamMP-Server
         working-directory: server
         env:
-          SERVER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.5' }}
+          SERVER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.6' }}
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -72,7 +75,9 @@ jobs:
 
       - name: Strip binary
         working-directory: server
-        run: strip -s build/BeamMP-Server
+        run: |
+          strip -s build/BeamMP-Server
+          ./build/BeamMP-Server --version
 
       - name: Upload server artifact
         uses: actions/upload-artifact@v4
@@ -111,7 +116,7 @@ jobs:
       - name: Configure BeamMP-Server
         working-directory: server
         env:
-          SERVER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.5' }}
+          SERVER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.6' }}
         run: |
           cmake -S . -B build `
             -DCMAKE_BUILD_TYPE=Release `
@@ -166,7 +171,7 @@ jobs:
       - name: Configure BeamMP-Launcher
         working-directory: launcher
         env:
-          LAUNCHER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.5' }}
+          LAUNCHER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.6' }}
         run: |
           cmake -S . -B build `
             -DCMAKE_BUILD_TYPE=Release `
@@ -220,6 +225,8 @@ jobs:
           cp artifacts/BeamMP-Launcher-win64/BeamMP-Launcher.exe release_assets/BeamMP-Launcher.exe
           cp artifacts/BeamMP-client-zip/dist/BeamMP.zip release_assets/BeamMP.zip
           cp artifacts/BeamMP-client-zip/tools/gen_manifest.py release_assets/gen_manifest.py
+          (cd release_assets && sha256sum BeamMP-Server-ubuntu24.04-x86_64 BeamMP-Server-win64.exe BeamMP-Launcher.exe BeamMP.zip gen_manifest.py > SHA256SUMS.txt)
+          cat release_assets/SHA256SUMS.txt
           ls -la release_assets
 
       - name: Publish GitHub Release

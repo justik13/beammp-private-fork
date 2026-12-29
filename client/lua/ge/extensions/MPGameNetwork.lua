@@ -24,6 +24,8 @@ local launcherConnected = false
 local isConnecting = false
 local socketPartialData
 local connectRetryTimer = 0
+local connectElapsed = 0
+local CONNECT_TIMEOUT_SEC = 2.5
 local MAX_OUTBOX_BYTES = 4 * 1024 * 1024
 local outbox = {}
 local outboxHead = 1
@@ -602,11 +604,20 @@ local function onUpdate(dt)
 	end
 	-- retry proxy connection while handshake is still completing
 	if isConnecting and not launcherConnected and TCPLauncherSocket then
-		connectRetryTimer = connectRetryTimer + dt
-		if connectRetryTimer >= 0.25 then
-			connectRetryTimer = 0
-			M.send('A')
+		connectElapsed = connectElapsed + dt
+		if connectElapsed >= CONNECT_TIMEOUT_SEC then
+			log('W', 'MPGameNetwork', 'Proxy socket connect timed out; resetting socket')
+			connectElapsed = 0
+			disconnectLauncher()
+		else
+			connectRetryTimer = connectRetryTimer + dt
+			if connectRetryTimer >= 0.25 then
+				connectRetryTimer = 0
+				M.send('A')
+			end
 		end
+	else
+		connectElapsed = 0
 	end
 end
 

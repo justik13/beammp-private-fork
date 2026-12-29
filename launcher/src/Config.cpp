@@ -99,10 +99,10 @@ void ParseConfig(const nlohmann::json& d) {
     }
     if (d.contains("Port") && d["Port"].is_number_integer()) {
         int port = d["Port"].get<int>();
-        if (port >= 1 && port <= 65535) {
+        if (port >= 1 && port <= 65534) {
             options.port = static_cast<unsigned int>(port);
         } else {
-            warn("Launcher.cfg Port out of range (1..65535); ignoring.");
+            warn("Launcher.cfg Port out of range (1..65534); ignoring.");
         }
     }
     if (d.contains("Nickname") && d["Nickname"].is_string()) {

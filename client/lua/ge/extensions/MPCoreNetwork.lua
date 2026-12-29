@@ -23,6 +23,8 @@ local sendStringBuff = stringBuffer.new()
 local headerBuf = ffi.new("uint32_t[1]")
 local launcherConnected = false
 local isConnecting = false
+local connectElapsed = 0
+local CONNECT_TIMEOUT_SEC = 2.0
 local socketPartialData
 local launcherVersion = "" -- used only for the server list
 local modVersion = "4.23.2" -- the mod version
@@ -461,7 +463,9 @@ local function loadLevel(map)
 
 	spawn.preventPlayerSpawning = true -- don't spawn default vehicle when joining server
 
-	currentServer.map = map
+	if currentServer then
+		currentServer.map = map
+	end
 
 	if freeroam_freeroam.onPlayerCameraReady ~= nop then -- temp fix for traffic spawning in MP
 		originalFreeroamOnPlayerCameraReady = freeroam_freeroam.onPlayerCameraReady
@@ -495,6 +499,9 @@ end
 local function loginReceived(params)
 	--log('M', 'loginReceived', 'Logging result received')
 	local result = jsonDecode(params)
+	if type(result) ~= "table" then
+		result = { success = false, message = "" }
+	end
 	if (result.success == true or result.Auth == 1) then
 		log('M', 'loginReceived', 'Login successful.')
 		loggedIn = true
@@ -629,10 +636,11 @@ end
 -- @usage MPCoreNetwork.promptAutoJoin(`...`)
 local function promptAutoJoin(params)
 	local info = jsonDecode(params)
-	if info and info.ip and info.port then
+	local portNum = info and tonumber(info.port) or nil
+	if info and info.ip and portNum and portNum >= 1 and portNum <= 65535 then
 		pendingAutoJoin = {
 			ip = tostring(info.ip),
-			port = tonumber(info.port)
+			port = math.floor(portNum)
 		}
 		-- Wait briefly on cold boot so UI/levels finish initializing; connect almost immediately if already in session
 		autoJoinDelay = isMpSession and 0.1 or 1.0
@@ -643,7 +651,7 @@ local function promptAutoJoin(params)
 end
 
 local function handleModWarning(params)
-	if params == 'MODS_FOUND' and settings.getValue("skipModSecurityWarning", false) == false and not currentServer.skipModWarning then
+	if params == 'MODS_FOUND' and settings.getValue("skipModSecurityWarning", false) == false and not (currentServer and currentServer.skipModWarning) then
 		guihooks.trigger('onBeamMPDownloadSecurityPrompt', params)
 	else 
 		send('WY') 
@@ -751,8 +759,13 @@ local function onUpdate(dt)
 		end
 	else
 		if isConnecting then
-			-- socket exists but handshake is still completing; retry heartbeat frequently
-			if reconnectTimer >= 0.25 then
+			-- socket exists but handshake is still completing; time out refused sockets so reconnect can recreate
+			connectElapsed = connectElapsed + dt
+			if connectElapsed >= CONNECT_TIMEOUT_SEC then
+				log('W', 'onUpdate', 'Core socket connect timed out; resetting socket')
+				connectElapsed = 0
+				handleConnectionClosed(true)
+			elseif reconnectTimer >= 0.25 then
 				reconnectTimer = 0
 				send('A') -- succeeds once connected, fires onLauncherConnected
 			end
@@ -760,6 +773,7 @@ local function onUpdate(dt)
 			-- no socket or socket died; create a fresh one
 			reconnectAttempt = reconnectAttempt + 1
 			reconnectTimer = 0
+			connectElapsed = 0
 			connectToLauncher(true)
 		end
 	end
@@ -772,6 +786,7 @@ end
 onLauncherConnected = function()
 	loggedIn = false
 	reconnectAttempt = 0
+	connectElapsed = 0
 	log('W', 'onLauncherConnected', 'onLauncherConnected')
 	send('Z') -- request launcher version
 	send('P') -- request launcher proxy port

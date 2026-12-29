@@ -793,6 +793,8 @@ void GameHandler(SOCKET Client) {
         CoreSocket = INVALID_SOCKET;
     }
     NetReset();
+    Terminate.store(true);
+    TCPTerminate.store(true);
     KillSocket(Client);
     SetUiStatus("Игра отключилась");
 }
@@ -816,8 +818,10 @@ void CoreMain() {
 #ifdef _WIN32
     WSADATA wsaData;
     iRes = WSAStartup(MAKEWORD(2, 2), &wsaData);
-    if (iRes)
-        debug("WSAStartup failed with error: " + std::to_string(iRes));
+    if (iRes) {
+        error("WSAStartup failed with error: " + std::to_string(iRes));
+        return;
+    }
 #endif
 
     ZeroMemory(&hints, sizeof(hints));

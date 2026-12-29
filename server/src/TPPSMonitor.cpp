@@ -37,9 +37,11 @@ TPPSMonitor::TPPSMonitor(TServer& Server)
 }
 void TPPSMonitor::operator()() {
     RegisterThread("PPSMonitor");
-    while (!mNetwork) {
-        // hard(-ish) spin
-        std::this_thread::yield();
+    while (NetworkPtr() == nullptr && !Application::IsShuttingDown()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (Application::IsShuttingDown()) {
+        return;
     }
     beammp_debug("PPSMonitor starting");
     Application::SetSubsystemStatus("PPSMonitor", Application::Status::Good);
@@ -61,9 +63,10 @@ void TPPSMonitor::operator()() {
                 } else
                     return true;
             }
-            if (c->GetCarCount() > 0) {
+            const int cars = c->GetCarCount();
+            if (cars > 0) {
                 C++;
-                V += c->GetCarCount();
+                V += cars;
             }
             // kick on "no ping"
             if (c->SecondsSinceLastPing() > (20 * 60)) {
@@ -76,12 +79,14 @@ void TPPSMonitor::operator()() {
 
             return true;
         });
-        for (auto& ClientToKick : TimedOutClients) {
-            Network().DisconnectClient(*ClientToKick, "Timeout");
+        if (auto* net = NetworkPtr()) {
+            for (auto& ClientToKick : TimedOutClients) {
+                net->DisconnectClient(*ClientToKick, "Timeout");
+            }
         }
         TimedOutClients.clear();
         const int ppsSnapshot = mInternalPPS.exchange(0, std::memory_order_relaxed);
-        if (C == 0 || ppsSnapshot == 0) {
+        if (C == 0 || V == 0 || ppsSnapshot == 0) {
             Application::SetPPS("-");
         } else {
             int R = (ppsSnapshot / C) / V;

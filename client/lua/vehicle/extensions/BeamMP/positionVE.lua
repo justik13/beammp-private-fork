@@ -112,9 +112,11 @@ local forceTpPending = false
 local remoteData = {
 	pos = vec3(0,0,0),
 	vel = vec3(0,0,0),
+	rawVel = vec3(0,0,0),
 	acc = vec3(0,0,0),
 	rot = quat(0,0,0,0),
 	rvel = vec3(0,0,0),
+	rawRvel = vec3(0,0,0),
 	racc = vec3(0,0,0),
 	timer = -1,
 	timeOffset = 0,
@@ -220,8 +222,9 @@ local function applyRemoteState(tim, ping, px, py, pz, vx, vy, vz, qx, qy, qz, q
 	local syncChanged = (remoteData.timer >= 0) and (remoteData.clockSynced ~= wantClockSynced)
 	if not isTp and not syncChanged and remoteData.timer > tim and (remoteData.timer - tim) < 3 then return end
 
+	local isDiscontinuity = isTp or syncChanged or remoteData.timer < 0 or (remoteData.timer - tim) > 3
 	local remoteDT = max(tim - remoteData.timer, 0.001)
-	if isTp or syncChanged or remoteData.timer < 0 or (remoteData.timer - tim) > 3 then
+	if isDiscontinuity then
 		remoteDT = 0.016
 	end
 
@@ -230,24 +233,29 @@ local function applyRemoteState(tim, ping, px, py, pz, vx, vy, vz, qx, qy, qz, q
 
 	remoteData.pos:set(px, py, pz)
 	remoteData.rot:set(qx, qy, qz, qw)
-	if isTp then
+	remoteData.rot:normalize()
+	if isDiscontinuity then
 		remoteData.acc:set(0, 0, 0)
 		remoteData.racc:set(0, 0, 0)
 		remoteVelSmoother:set(vel)
 		remoteRvelSmoother:set(rvel)
 		remoteAccSmoother:reset()
 		remoteRaccSmoother:reset()
-		forceTpPending = true
+		if isTp then
+			forceTpPending = true
+		end
 	else
 		remoteData.acc:set(vel)
-		remoteData.acc:setSub(remoteData.vel)
+		remoteData.acc:setSub(remoteData.rawVel)
 		remoteData.acc:setScaled(1 / remoteDT)
 		limitVecLength(remoteData.acc, maxAcc)
 		remoteData.racc:set(rvel)
-		remoteData.racc:setSub(remoteData.rvel)
+		remoteData.racc:setSub(remoteData.rawRvel)
 		remoteData.racc:setScaled(1 / remoteDT)
 		limitVecLength(remoteData.racc, maxRacc)
 	end
+	remoteData.rawVel:set(vel)
+	remoteData.rawRvel:set(rvel)
 	remoteData.vel:set(vel)
 	remoteData.vel:setScaled(simspeedfraction)
 	remoteData.rvel:set(rvel)

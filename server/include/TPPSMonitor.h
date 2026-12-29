@@ -35,12 +35,12 @@ public:
     void SetInternalPPS(int NewPPS) { mInternalPPS.store(NewPPS, std::memory_order_relaxed); }
     void IncrementInternalPPS() { mInternalPPS.fetch_add(1, std::memory_order_relaxed); }
     [[nodiscard]] int InternalPPS() const { return mInternalPPS.load(std::memory_order_relaxed); }
-    void SetNetwork(TNetwork& Server) { mNetwork = std::ref(Server); }
+    void SetNetwork(TNetwork& Server) { mNetwork.store(&Server, std::memory_order_release); }
 
 private:
-    TNetwork& Network() { return mNetwork->get(); }
+    TNetwork* NetworkPtr() const { return mNetwork.load(std::memory_order_acquire); }
 
     TServer& mServer;
-    std::optional<std::reference_wrapper<TNetwork>> mNetwork { std::nullopt };
+    std::atomic<TNetwork*> mNetwork { nullptr };
     std::atomic<int> mInternalPPS { 0 };
 };

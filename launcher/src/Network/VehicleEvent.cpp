@@ -189,7 +189,7 @@ std::string TCPRcv(SOCKET Sock) {
         }
     }
 
-    if (!Ret.empty() && (Ret[0] == 'E' || Ret[0] == 'K'))
+    if (!Ret.empty() && Ret[0] == 'K')
         UUl(Ret.substr(1));
     return Ret;
 }
@@ -201,7 +201,11 @@ void TCPClientMain(const std::string& IP, int Port) {
     int RetCode;
 #ifdef _WIN32
     WSADATA wsaData;
-    WSAStartup(MAKEWORD(2, 2), &wsaData);
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+        error("Client: WSAStartup failed!");
+        Terminate.store(true);
+        return;
+    }
 #endif
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 

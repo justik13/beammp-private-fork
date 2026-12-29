@@ -145,10 +145,17 @@ void NetReset() {
         KillSocket(deadTcp);
     }
     SOCKET deadGSock = INVALID_SOCKET;
+    SOCKET deadCSock = INVALID_SOCKET;
     {
         std::lock_guard sockLock(gGameSockMutex);
         deadGSock = GSocket;
         GSocket = INVALID_SOCKET;
+        deadCSock = CSocket;
+        CSocket = INVALID_SOCKET;
+    }
+    if (deadCSock != INVALID_SOCKET) {
+        debug("Terminating Game CSocket: " + std::to_string(deadCSock));
+        KillSocket(deadCSock);
     }
     if (deadGSock != INVALID_SOCKET) {
         debug("Terminating GTCP Socket: " + std::to_string(deadGSock));
@@ -216,9 +223,9 @@ SOCKET SetupListener() {
 }
 void AutoPing(uint64_t myGen) {
     while (!Terminate.load() && !gAutoPingStop.load() && gAutoPingGen.load() == myGen) {
-        ServerSend("p", false);
         PingStartNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
+        ServerSend("p", false);
         for (int i = 0; i < 10; ++i) {
             if (Terminate.load() || gAutoPingStop.load() || gAutoPingGen.load() != myGen) {
                 return;

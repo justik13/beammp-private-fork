@@ -142,7 +142,9 @@ void TConfig::FlushToFile() {
     data["General"][StrMap.data()] = Application::Settings.getAsString(Settings::Key::General_Map);
     data["General"][StrDescription.data()] = Application::Settings.getAsString(Settings::Key::General_Description);
     data["General"][StrResourceFolder.data()] = Application::Settings.getAsString(Settings::Key::General_ResourceFolder);
-    data["General"][StrPassword.data()] = Application::Settings.getAsString(Settings::Key::General_Password);
+    data["General"][StrPassword.data()] = mPasswordFromEnv
+        ? mFilePassword
+        : Application::Settings.getAsString(Settings::Key::General_Password);
     SetComment(data["General"][StrPassword.data()].comments(), " Optional password required to join this server. Leave empty to disable.");
     std::stringstream Ss;
     Ss << "# This is the BeamMP Private Fork Server config file.\n"
@@ -282,7 +284,16 @@ void TConfig::ParseFromFile(std::string_view name) {
         TryReadValue(data, "General", StrResourceFolder, EnvStrResourceFolder, Settings::Key::General_ResourceFolder);
         TryReadValue(data, "General", StrLogChat, EnvStrLogChat, Settings::Key::General_LogChat);
         TryReadValue(data, "General", StrAllowGuests, EnvStrAllowGuests, Settings::Key::General_AllowGuests);
-        if (mDisableConfig || std::getenv(EnvStrPassword.data()) != nullptr || (data.contains("General") && data.at("General").contains("Password"))) {
+        mPasswordFromEnv = false;
+        mFilePassword.clear();
+        if (data.contains("General") && data.at("General").contains("Password") && data.at("General").at("Password").is_string()) {
+            mFilePassword = data.at("General").at("Password").as_string();
+        }
+        const char* envPw = std::getenv(EnvStrPassword.data());
+        if (envPw != nullptr && std::strcmp(envPw, "") != 0) {
+            mPasswordFromEnv = true;
+            Application::Settings.set(Settings::Key::General_Password, std::string(envPw));
+        } else if (mDisableConfig || (data.contains("General") && data.at("General").contains("Password"))) {
             TryReadValue(data, "General", StrPassword, EnvStrPassword, Settings::Key::General_Password);
         }
 

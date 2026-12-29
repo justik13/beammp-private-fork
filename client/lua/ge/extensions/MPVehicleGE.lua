@@ -1797,12 +1797,14 @@ local function onVehicleDestroyed(gameVehicleID)
 						end
 					end
 					MPGameNetwork.send(MPNetworkHelpers.generatePacketBuffer('Od',serverVehicleID))
+					if positionGE and positionGE.clearVehicle then positionGE.clearVehicle(serverVehicleID) end
 					vehicles[serverVehicleID]:delete()
 				end
 			end
 		else
 			log('I', "onVehicleDestroyed", string.format("Vehicle %i (%s) removed by server", gameVehicleID, serverVehicleID or "?"))
 			onVehicleDestroyedAllowed = true
+			if positionGE and positionGE.clearVehicle then positionGE.clearVehicle(serverVehicleID) end
 			vehicles[serverVehicleID]:delete()
 		end
 
@@ -1899,6 +1901,10 @@ local function onVehicleResetted(gameVehicleID)
 		if vehicle and vehicle.serverVehicleString and vehicle.isLocal then -- If serverVehicleID not null and player own vehicle -- If it's not null
 			--print("Vehicle "..gameVehicleID.." resetted by client")
 			local veh = getObjectByID(gameVehicleID)
+			if not veh then return end
+			if positionGE and positionGE.markTeleport then
+				positionGE.markTeleport(vehicle.serverVehicleString)
+			end
 			local pos = veh:getPosition()
 			local rot = quatFromDir(-vec3(veh:getDirectionVector()), vec3(veh:getDirectionVectorUp()))
 			local tempTable = {
@@ -2119,7 +2125,7 @@ end
 local function onServerVehicleResetted(serverVehicleID, data)
 	--print("Reset Event Received for a player")
 	local gameVehicleID = getGameVehicleID(serverVehicleID) -- Get game ID
-	if localCounter - (lastResetTime[serverVehicleID] or 0) > 0.05 then
+	if localCounter - (lastResetTime[serverVehicleID] or -1) > 0.05 then
 		lastResetTime[serverVehicleID] = localCounter
 		if gameVehicleID and gameVehicleID ~= -1 then
 			local veh = getObjectByID(gameVehicleID) -- Get associated vehicle

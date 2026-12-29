@@ -62,9 +62,9 @@ void InitOptions(int argc, const char *argv[], Options &options) {
                 error("Invalid port specified: " + std::string(argv[i + 1]) + " " + std::string(e.what()));
             }
 
-            if (!parsedOk || port <= 0 || port > 65535) {
+            if (!parsedOk || port <= 0 || port >= 65535) {
                 std::string error_message =
-                    "Port invalid, must be between 1 and 65535, resorting to default (";
+                    "Port invalid, must be between 1 and 65534, resorting to default (";
                 error_message += std::to_string(options.port);
                 error_message += ")";
                 error(error_message);

@@ -25,6 +25,7 @@
 #include <Security/Init.h>
 #include <atomic>
 #include <filesystem>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -35,90 +36,104 @@ std::atomic<bool> GameRunning { false };
 #if defined(_WIN32)
 std::wstring QueryKey(HKEY hKey, int ID);
 std::filesystem::path GetGamePath() {
+    static std::mutex gGamePathMutex;
+    std::lock_guard lock(gGamePathMutex);
     static std::filesystem::path Path;
     if (!Path.empty())
         return Path.wstring();
 
+    auto stripUtf8Bom = [](std::string& s) {
+        if (s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF
+            && static_cast<unsigned char>(s[1]) == 0xBB
+            && static_cast<unsigned char>(s[2]) == 0xBF) {
+            s.erase(0, 3);
+        }
+    };
+
     if (options.user_path) {
-        if (std::filesystem::exists(options.user_path)) {
-            Path = options.user_path;
+        std::filesystem::path userOptPath(Utils::ToWString(options.user_path));
+        if (std::filesystem::exists(userOptPath)) {
+            Path = userOptPath;
             debug(L"Using custom user folder path: " + Path.wstring());
         } else
             warn(L"Invalid or non-existent path (" + Utils::ToWString(options.user_path) + L") specified using --user-path, skipping");
     }
 
-    if (const auto startupIniPath = std::filesystem::path(GetGameDir()) / "startup.ini"; exists(startupIniPath)) {
+    if (Path.empty()) {
+        if (const auto startupIniPath = std::filesystem::path(GetGameDir()) / "startup.ini"; exists(startupIniPath)) {
+            if (std::ifstream startupIni(startupIniPath, std::ios::binary); startupIni.is_open()) {
+                std::string contents((std::istreambuf_iterator<char>(startupIni)), std::istreambuf_iterator<char>());
+                startupIni.close();
+                stripUtf8Bom(contents);
 
-        if (std::ifstream startupIni(startupIniPath); startupIni.is_open()) {
-            std::string contents((std::istreambuf_iterator<char>(startupIni)), std::istreambuf_iterator<char>());
-            startupIni.close();
+                auto ini = Utils::ParseINI(contents);
+                if (ini.empty())
+                    warn("Failed to parse startup.ini");
+                else
+                    debug("Successfully parsed startup.ini");
 
-            auto ini = Utils::ParseINI(contents);
-            if (ini.empty()) 
-                warn("Failed to parse startup.ini");
-            else
-                debug("Successfully parsed startup.ini");
-
-            std::wstring userPath;
-            if (ini.contains("filesystem") && std::holds_alternative<std::map<std::string, std::string>>(ini["filesystem"])) {
-                auto& fsMap = std::get<std::map<std::string, std::string>>(ini["filesystem"]);
-                if (fsMap.contains("UserPath")) {
-                    userPath = Utils::ToWString(fsMap["UserPath"]);
+                std::wstring userPath;
+                if (ini.contains("filesystem") && std::holds_alternative<std::map<std::string, std::string>>(ini["filesystem"])) {
+                    auto& fsMap = std::get<std::map<std::string, std::string>>(ini["filesystem"]);
+                    if (fsMap.contains("UserPath")) {
+                        userPath = Utils::ToWString(fsMap["UserPath"]);
+                    }
                 }
-            }
 
-            if (userPath = Utils::ExpandEnvVars(userPath); !userPath.empty() && std::filesystem::exists(userPath)) {
-                Path = userPath;
-                debug(L"Using custom user folder path from startup.ini: " + Path.wstring());
-            } else
-                warn(L"Found custom user folder path (" + userPath + L") in startup.ini but it doesn't exist, skipping");
+                if (userPath = Utils::ExpandEnvVars(userPath); !userPath.empty() && std::filesystem::exists(userPath)) {
+                    Path = userPath;
+                    debug(L"Using custom user folder path from startup.ini: " + Path.wstring());
+                } else
+                    warn(L"Found custom user folder path (" + userPath + L") in startup.ini but it doesn't exist, skipping");
+            }
+        }
+    }
+
+    if (Path.empty()) {
+        std::array<wchar_t, MAX_PATH> appDataPath {};
+        HRESULT result = SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, appDataPath.data());
+
+        if (!SUCCEEDED(result)) {
+            fatal("Cannot get Local Appdata directory");
+        }
+
+        auto BeamNGAppdataPath = std::filesystem::path(appDataPath.data()) / "BeamNG";
+
+        if (const auto beamngIniPath = BeamNGAppdataPath / "BeamNG.Drive.ini"; exists(beamngIniPath)) {
+            if (std::ifstream beamngIni(beamngIniPath, std::ios::binary); beamngIni.is_open()) {
+                std::string contents((std::istreambuf_iterator<char>(beamngIni)), std::istreambuf_iterator<char>());
+                beamngIni.close();
+                stripUtf8Bom(contents);
+
+                auto ini = Utils::ParseINI(contents);
+                if (ini.empty())
+                    warn("Failed to parse BeamNG.Drive.ini");
+                else
+                    debug("Successfully parsed BeamNG.Drive.ini");
+
+                std::wstring userPath;
+
+                if (ini.contains("userFolder") && std::holds_alternative<std::string>(ini["userFolder"])) {
+                    userPath = Utils::ToWString(std::get<std::string>(ini["userFolder"]));
+                    size_t first = userPath.find_first_not_of(L" \t");
+                    if (first == std::wstring::npos) {
+                        userPath.clear();
+                    } else {
+                        userPath.erase(0, first);
+                    }
+                }
+
+                if (userPath = std::filesystem::path(Utils::ExpandEnvVars(userPath)).wstring();
+                    !userPath.empty() && std::filesystem::exists(userPath)) {
+                    Path = userPath;
+                    debug(L"Using custom user folder path from BeamNG.Drive.ini: " + Path.wstring());
+                } else
+                    warn(L"Found custom user folder path (" + userPath + L") in BeamNG.Drive.ini but it doesn't exist, skipping");
+            }
         }
 
         if (Path.empty()) {
-            std::array<wchar_t, MAX_PATH> appDataPath {};
-            HRESULT result = SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, appDataPath.data());
-
-            if (!SUCCEEDED(result)) {
-                fatal("Cannot get Local Appdata directory");
-            }
-
-            auto BeamNGAppdataPath = std::filesystem::path(appDataPath.data()) / "BeamNG";
-
-            if (const auto beamngIniPath = BeamNGAppdataPath / "BeamNG.Drive.ini"; exists(beamngIniPath)) {
-                if (std::ifstream beamngIni(beamngIniPath); beamngIni.is_open()) {
-                    std::string contents((std::istreambuf_iterator<char>(beamngIni)), std::istreambuf_iterator<char>());
-                    beamngIni.close();
-
-                    auto ini = Utils::ParseINI(contents);
-                    if (ini.empty())
-                        warn("Failed to parse BeamNG.Drive.ini");
-                    else
-                        debug("Successfully parsed BeamNG.Drive.ini");
-
-                    std::wstring userPath;
-
-                    if (ini.contains("userFolder") && std::holds_alternative<std::string>(ini["userFolder"])) {
-                        userPath = Utils::ToWString(std::get<std::string>(ini["userFolder"]));
-                        size_t first = userPath.find_first_not_of(L" \t");
-                        if (first == std::wstring::npos) {
-                            userPath.clear();
-                        } else {
-                            userPath.erase(0, first);
-                        }
-                    }
-
-                    if (userPath = std::filesystem::path(Utils::ExpandEnvVars(userPath)).wstring();
-                        !userPath.empty() && std::filesystem::exists(userPath)) {
-                        Path = userPath;
-                        debug(L"Using custom user folder path from BeamNG.Drive.ini: " + Path.wstring());
-                    } else
-                        warn(L"Found custom user folder path (" + userPath + L") in BeamNG.Drive.ini but it doesn't exist, skipping");
-                }
-            }
-
-            if (Path.empty()) {
-                Path = BeamNGAppdataPath / "BeamNG.drive";
-            }
+            Path = BeamNGAppdataPath / "BeamNG.drive";
         }
     }
 
