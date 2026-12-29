@@ -54,7 +54,11 @@ TLuaEngine::TLuaEngine()
     if (!fs::exists(mResourceServerPath)) {
         fs::create_directory(mResourceServerPath);
     }
-    Application::RegisterShutdownHandler([&] {
+    auto alive = mAlive;
+    Application::RegisterShutdownHandler([this, alive] {
+        if (!alive->load(std::memory_order_acquire)) {
+            return;
+        }
         Application::SetSubsystemStatus("LuaEngine", Application::Status::ShuttingDown);
         mStopping.store(true, std::memory_order_release);
         mResultsToCheckCond.notify_all();
@@ -75,6 +79,7 @@ TLuaEngine::TLuaEngine()
 }
 
 TLuaEngine::~TLuaEngine() noexcept {
+    mAlive->store(false, std::memory_order_release);
     mStopping.store(true, std::memory_order_release);
     mResultsToCheckCond.notify_all();
     if (mThread.joinable()) {
@@ -105,10 +110,6 @@ void TLuaEngine::StateThreadData::Stop() noexcept {
 
 TLuaEngine::StateThreadData::~StateThreadData() noexcept {
     Stop();
-    if (mState != nullptr) {
-        lua_close(mState);
-        mState = nullptr;
-    }
     beammp_debug("\"" + mStateId + "\" destroyed");
 }
 
@@ -944,7 +945,8 @@ sol::table TLuaEngine::StateThreadData::Lua_JsonDecode(const std::string& str) {
 TLuaEngine::StateThreadData::StateThreadData(const std::string& Name, TLuaStateId StateId, TLuaEngine& Engine)
     : mName(Name)
     , mStateId(StateId)
-    , mState(luaL_newstate())
+    , mOwnedState(luaL_newstate())
+    , mState(mOwnedState.ptr)
     , mEngine(&Engine) {
     if (!mState) {
         beammp_error("failed to create lua state for \"" + StateId + "\"");

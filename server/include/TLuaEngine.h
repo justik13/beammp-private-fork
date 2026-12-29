@@ -274,8 +274,22 @@ private:
         prof::UnitProfileCollection mProfile {};
         std::unordered_map<std::string, prof::TimePoint> mProfileStarts;
 
+        struct OwnedLuaState {
+            lua_State* ptr { nullptr };
+            explicit OwnedLuaState(lua_State* p) noexcept : ptr(p) {}
+            OwnedLuaState(const OwnedLuaState&) = delete;
+            OwnedLuaState& operator=(const OwnedLuaState&) = delete;
+            ~OwnedLuaState() noexcept {
+                if (ptr != nullptr) {
+                    lua_close(ptr);
+                    ptr = nullptr;
+                }
+            }
+        };
+
         std::string mName;
         TLuaStateId mStateId;
+        OwnedLuaState mOwnedState;
         lua_State* mState;
         std::atomic<bool> mStopping { false };
         std::queue<std::pair<TLuaChunk, std::shared_ptr<TLuaVoidResult>>> mStateExecuteQueue;
@@ -316,6 +330,7 @@ private:
     std::mutex mResultsToCheckMutex;
     std::condition_variable mResultsToCheckCond;
     std::atomic<bool> mStopping { false };
+    std::shared_ptr<std::atomic<bool>> mAlive { std::make_shared<std::atomic<bool>>(true) };
 };
 
 // std::any TriggerLuaEvent(const std::string& Event, bool local, TLuaPlugin* Caller, std::shared_ptr<TLuaArg> arg, bool Wait);
