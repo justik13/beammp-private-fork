@@ -822,8 +822,8 @@ TEST_CASE("BinaryPosPacket layout and roundtrip") {
 }
 
 TEST_CASE("TClient::AcceptPositionSeq ordering, wraparound, teleport, and map cap") {
-    boost::asio::io_context ioCtx;
-    TClient client { boost::asio::ip::tcp::socket { ioCtx } };
+    TServer server { {} };
+    TClient client { server, ip::tcp::socket { server.IoCtx() } };
 
     CHECK(client.AcceptPositionSeq(0, 10u, false));
     CHECK_FALSE(client.AcceptPositionSeq(0, 10u, false)); // duplicate
