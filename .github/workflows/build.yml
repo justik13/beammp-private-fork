@@ -12,6 +12,9 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
+permissions:
+  contents: read
+
 env:
   CMAKE_BUILD_TYPE: Release
   VCPKG_COMMIT: "5bf0c55239da398b8c6f450818c9e28d36bf9966"
@@ -96,7 +99,7 @@ jobs:
       - name: Configure BeamMP-Server
         working-directory: server
         env:
-          SERVER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.5' }}
+          SERVER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.6' }}
           ENABLE_TESTS: ${{ startsWith(github.ref, 'refs/tags/v') && 'OFF' || 'ON' }}
           SCCACHE_DIR: ${{ runner.workspace }}/sccache
           SCCACHE_CACHE_SIZE: 500M
@@ -136,7 +139,9 @@ jobs:
 
       - name: Strip binary
         working-directory: server
-        run: strip -s build/BeamMP-Server
+        run: |
+          strip -s build/BeamMP-Server
+          ./build/BeamMP-Server --version
 
       - name: Upload server artifact
         uses: actions/upload-artifact@v4
@@ -198,7 +203,7 @@ jobs:
       - name: Configure BeamMP-Server
         working-directory: server
         env:
-          SERVER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.5' }}
+          SERVER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.6' }}
           ENABLE_TESTS: ${{ startsWith(github.ref, 'refs/tags/v') && 'OFF' || 'ON' }}
           SCCACHE_DIR: ${{ runner.workspace }}/sccache
           SCCACHE_CACHE_SIZE: 500M
@@ -299,7 +304,7 @@ jobs:
       - name: Configure BeamMP-Launcher
         working-directory: launcher
         env:
-          LAUNCHER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.5' }}
+          LAUNCHER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.6' }}
           SCCACHE_DIR: ${{ runner.workspace }}/sccache
           SCCACHE_CACHE_SIZE: 500M
         run: |
@@ -369,6 +374,8 @@ jobs:
           cp artifacts/BeamMP-Launcher-win64/BeamMP-Launcher.exe release_assets/BeamMP-Launcher.exe
           cp artifacts/BeamMP-client-zip/dist/BeamMP.zip release_assets/BeamMP.zip
           cp artifacts/BeamMP-client-zip/tools/gen_manifest.py release_assets/gen_manifest.py
+          (cd release_assets && sha256sum BeamMP-Launcher.exe BeamMP-Server-win64.exe BeamMP-Server-ubuntu24.04-x86_64 BeamMP.zip gen_manifest.py > SHA256SUMS.txt)
+          cat release_assets/SHA256SUMS.txt
           ls -la release_assets
 
       - name: Publish GitHub Release
