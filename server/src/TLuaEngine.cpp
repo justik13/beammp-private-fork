@@ -187,7 +187,12 @@ void TLuaEngine::operator()() {
 
         if (StatesEmpty) {
             beammp_trace("No Lua states, event loop running extremely sparsely");
-            Application::SleepSafeSeconds(10);
+            for (int i = 0; i < 200; ++i) {
+                if (mStopping.load(std::memory_order_acquire) || Application::IsShuttingDown()) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
         } else {
             constexpr double NsFactor = 1000000.0;
             constexpr double Expected = 10.0; // ms

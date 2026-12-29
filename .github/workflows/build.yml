@@ -71,7 +71,13 @@ jobs:
 
       - name: Run unit tests
         working-directory: server
-        run: ./build/BeamMP-Server-tests
+        run: |
+          if ! ./build/BeamMP-Server-tests; then
+            if command -v gdb >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y gdb); then
+              gdb -batch -ex "run --no-breaks" -ex "thread apply all bt" ./build/BeamMP-Server-tests || true
+            fi
+            exit 1
+          fi
 
       - name: Strip binary
         working-directory: server
