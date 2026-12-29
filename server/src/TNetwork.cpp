@@ -448,7 +448,7 @@ void TNetwork::UDPServerMain() {
 
     if (ec) {
         beammp_errorf("Failed to parse IP: {}", ec.message());
-        Application::RequestGracefulShutdown();
+        RequestGracefulShutdown();
         return;
     }
 
@@ -464,7 +464,7 @@ void TNetwork::UDPServerMain() {
     if (ec) {
         beammp_error("open() failed: " + ec.message());
         std::this_thread::sleep_for(std::chrono::seconds(5));
-        Application::RequestGracefulShutdown();
+        RequestGracefulShutdown();
         return;
     }
     {
@@ -506,7 +506,7 @@ void TNetwork::UDPServerMain() {
     if (ec) {
         beammp_error("bind() failed: " + ec.message());
         std::this_thread::sleep_for(std::chrono::seconds(5));
-        Application::RequestGracefulShutdown();
+        RequestGracefulShutdown();
         return;
     }
     Application::SetSubsystemStatus("UDPNetwork", Application::Status::Good);
@@ -597,7 +597,7 @@ void TNetwork::TCPServerMain() {
     }
     if (ec) {
         beammp_errorf("Failed to open TCP acceptor: {}", ec.message());
-        Application::RequestGracefulShutdown();
+        RequestGracefulShutdown();
         return;
     }
     {
@@ -651,7 +651,7 @@ void TNetwork::TCPServerMain() {
         }
         beammp_errorf("bind()/listen() failed on {}:{}: {}",
             ListenEp.address().to_string(), static_cast<uint16_t>(ListenEp.port()), ec.message());
-        Application::RequestGracefulShutdown();
+        RequestGracefulShutdown();
         return;
     }
     Application::SetSubsystemStatus("TCPNetwork", Application::Status::Good);
