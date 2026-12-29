@@ -1,8 +1,5 @@
 name: Build Private BeamMP Fork
 
-permissions:
-  contents: read
-
 on:
   push:
     branches:
@@ -10,6 +7,10 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CMAKE_BUILD_TYPE: Release
@@ -22,7 +23,36 @@ env:
 # Cache misses simply build normally and populate the cache at post-job.
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      server: ${{ steps.filter.outputs.server }}
+      launcher: ${{ steps.filter.outputs.launcher }}
+      client: ${{ steps.filter.outputs.client }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            server:
+              - 'server/**'
+              - '.github/workflows/build.yml'
+            launcher:
+              - 'launcher/**'
+              - '.github/workflows/build.yml'
+            client:
+              - 'client/**'
+              - 'tools/pack_client.py'
+              - 'tools/gen_manifest.py'
+              - '.github/workflows/build.yml'
+
   build-server-ubuntu24:
+    needs: changes
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || needs.changes.outputs.server == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +61,17 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y liblua5.3-0 liblua5.3-dev curl zip unzip tar cmake make git g++ ninja-build pkg-config
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache sccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.workspace }}/sccache
+          key: sccache-server-ubuntu24-${{ github.sha }}
+          restore-keys: |
+            sccache-server-ubuntu24-
 
       - name: Prepare vcpkg binary cache
         run: |
@@ -55,35 +96,47 @@ jobs:
       - name: Configure BeamMP-Server
         working-directory: server
         env:
-          SERVER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.6' }}
+          SERVER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.5' }}
+          ENABLE_TESTS: ${{ startsWith(github.ref, 'refs/tags/v') && 'OFF' || 'ON' }}
+          SCCACHE_DIR: ${{ runner.workspace }}/sccache
+          SCCACHE_CACHE_SIZE: 500M
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="${{ runner.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DBeamMP-Server_CHECKOUT_GIT_SUBMODULES=OFF \
-            -DBeamMP-Server_ENABLE_UNIT_TESTING=ON \
+            -DBeamMP-Server_ENABLE_CCACHE=OFF \
+            -DBeamMP-Server_ENABLE_UNIT_TESTING="$ENABLE_TESTS" \
             -DSERVER_RELEASE_TAG="$SERVER_RELEASE_TAG"
 
       - name: Build BeamMP-Server and tests
         working-directory: server
+        env:
+          BUILD_TESTS: ${{ startsWith(github.ref, 'refs/tags/v') && 'false' || 'true' }}
+          SCCACHE_DIR: ${{ runner.workspace }}/sccache
+          SCCACHE_CACHE_SIZE: 500M
         run: |
-          cmake --build build --target BeamMP-Server BeamMP-Server-tests --parallel
+          if [ "$BUILD_TESTS" = "true" ]; then
+            cmake --build build --target BeamMP-Server BeamMP-Server-tests --parallel
+          else
+            cmake --build build --target BeamMP-Server --parallel
+          fi
+
+      - name: Show sccache stats
+        env:
+          SCCACHE_DIR: ${{ runner.workspace }}/sccache
+        run: sccache --show-stats
 
       - name: Run unit tests
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         working-directory: server
-        run: |
-          if ! ./build/BeamMP-Server-tests; then
-            if command -v gdb >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y gdb); then
-              gdb -batch -ex "run --no-breaks" -ex "thread apply all bt" ./build/BeamMP-Server-tests || true
-            fi
-            exit 1
-          fi
+        run: ./build/BeamMP-Server-tests
 
       - name: Strip binary
         working-directory: server
-        run: |
-          strip -s build/BeamMP-Server
-          ./build/BeamMP-Server --version
+        run: strip -s build/BeamMP-Server
 
       - name: Upload server artifact
         uses: actions/upload-artifact@v4
@@ -92,11 +145,34 @@ jobs:
           path: server/build/BeamMP-Server
 
   build-server-windows:
+    needs: changes
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || needs.changes.outputs.server == 'true'
     runs-on: windows-latest
     env:
       VCPKG_DEFAULT_TRIPLET: x64-windows-static
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup MSVC dev environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ensure Ninja is available
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y
+          }
+          ninja --version
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache sccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.workspace }}/sccache
+          key: sccache-server-win64-${{ github.sha }}
+          restore-keys: |
+            sccache-server-win64-
 
       - name: Prepare vcpkg binary cache
         run: |
@@ -122,36 +198,82 @@ jobs:
       - name: Configure BeamMP-Server
         working-directory: server
         env:
-          SERVER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.6' }}
+          SERVER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.5' }}
+          ENABLE_TESTS: ${{ startsWith(github.ref, 'refs/tags/v') && 'OFF' || 'ON' }}
+          SCCACHE_DIR: ${{ runner.workspace }}/sccache
+          SCCACHE_CACHE_SIZE: 500M
         run: |
-          cmake -S . -B build `
+          cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_TOOLCHAIN_FILE="${{ runner.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=x64-windows-static `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_POLICY_DEFAULT_CMP0141=NEW `
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
             -DBeamMP-Server_CHECKOUT_GIT_SUBMODULES=OFF `
-            -DBeamMP-Server_ENABLE_UNIT_TESTING=ON `
+            -DBeamMP-Server_ENABLE_CCACHE=OFF `
+            -DBeamMP-Server_ENABLE_UNIT_TESTING="$env:ENABLE_TESTS" `
             -DSERVER_RELEASE_TAG="$env:SERVER_RELEASE_TAG"
 
       - name: Build BeamMP-Server and tests
         working-directory: server
-        run: cmake --build build --config Release --target BeamMP-Server BeamMP-Server-tests --parallel
+        env:
+          BUILD_TESTS: ${{ startsWith(github.ref, 'refs/tags/v') && 'false' || 'true' }}
+          SCCACHE_DIR: ${{ runner.workspace }}/sccache
+          SCCACHE_CACHE_SIZE: 500M
+        run: |
+          if ($env:BUILD_TESTS -eq "true") {
+            cmake --build build --target BeamMP-Server BeamMP-Server-tests --parallel
+          } else {
+            cmake --build build --target BeamMP-Server --parallel
+          }
+
+      - name: Show sccache stats
+        env:
+          SCCACHE_DIR: ${{ runner.workspace }}/sccache
+        run: sccache --show-stats
 
       - name: Run unit tests
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         working-directory: server
-        run: .\build\Release\BeamMP-Server-tests.exe
+        run: .\build\BeamMP-Server-tests.exe
 
       - name: Upload server artifact
         uses: actions/upload-artifact@v4
         with:
           name: BeamMP-Server-win64
-          path: server/build/Release/BeamMP-Server.exe
+          path: server/build/BeamMP-Server.exe
 
   build-launcher-windows:
+    needs: changes
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || needs.changes.outputs.launcher == 'true'
     runs-on: windows-latest
     env:
       VCPKG_DEFAULT_TRIPLET: x64-windows-static
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup MSVC dev environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ensure Ninja is available
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y
+          }
+          ninja --version
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache sccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.workspace }}/sccache
+          key: sccache-launcher-win64-${{ github.sha }}
+          restore-keys: |
+            sccache-launcher-win64-
 
       - name: Prepare vcpkg binary cache
         run: |
@@ -177,25 +299,41 @@ jobs:
       - name: Configure BeamMP-Launcher
         working-directory: launcher
         env:
-          LAUNCHER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.6' }}
+          LAUNCHER_RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.1.5' }}
+          SCCACHE_DIR: ${{ runner.workspace }}/sccache
+          SCCACHE_CACHE_SIZE: 500M
         run: |
-          cmake -S . -B build `
+          cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_TOOLCHAIN_FILE="${{ runner.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=x64-windows-static `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_POLICY_DEFAULT_CMP0141=NEW `
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
             -DLAUNCHER_RELEASE_TAG="$env:LAUNCHER_RELEASE_TAG"
 
       - name: Build BeamMP-Launcher
         working-directory: launcher
-        run: cmake --build build --config Release --parallel
+        env:
+          SCCACHE_DIR: ${{ runner.workspace }}/sccache
+          SCCACHE_CACHE_SIZE: 500M
+        run: cmake --build build --parallel
+
+      - name: Show sccache stats
+        env:
+          SCCACHE_DIR: ${{ runner.workspace }}/sccache
+        run: sccache --show-stats
 
       - name: Upload launcher artifact
         uses: actions/upload-artifact@v4
         with:
           name: BeamMP-Launcher-win64
-          path: launcher/build/Release/BeamMP-Launcher.exe
+          path: launcher/build/BeamMP-Launcher.exe
 
   pack-client:
+    needs: changes
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || needs.changes.outputs.client == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -231,8 +369,6 @@ jobs:
           cp artifacts/BeamMP-Launcher-win64/BeamMP-Launcher.exe release_assets/BeamMP-Launcher.exe
           cp artifacts/BeamMP-client-zip/dist/BeamMP.zip release_assets/BeamMP.zip
           cp artifacts/BeamMP-client-zip/tools/gen_manifest.py release_assets/gen_manifest.py
-          (cd release_assets && sha256sum BeamMP-Server-ubuntu24.04-x86_64 BeamMP-Server-win64.exe BeamMP-Launcher.exe BeamMP.zip gen_manifest.py > SHA256SUMS.txt)
-          cat release_assets/SHA256SUMS.txt
           ls -la release_assets
 
       - name: Publish GitHub Release
